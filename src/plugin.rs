@@ -373,6 +373,7 @@ pub struct SpotifyPlugin {
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    names: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cwd: PathBuf,
 }
 
@@ -393,7 +394,7 @@ impl SpotifyPlugin {
             web::reset_tokens();
         });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, watcher: Mutex::new(None), login, server: Mutex::new(None), cwd };
+        let p = SpotifyPlugin { state, watcher: Mutex::new(None), login, server: Mutex::new(None), names: Mutex::new(None), cwd };
         p.apply(settings, true);
         p
     }
@@ -405,14 +406,15 @@ impl SpotifyPlugin {
     /// Подставляет новые настройки и включает/выключает наблюдатель за разговором.
     fn apply(&self, settings: &Map<String, Value>, announce: bool) {
         self.login.set_settings(settings.clone());
-        let ctx = Arc::new(Ctx::build(settings, None));
-        let (talk, watching) = {
+        // Ключи собираем под замком состояния: сохранение со страницы не затрётся старым снимком.
+        let (ctx, talk, watching) = {
             let mut st = self.state.lock().unwrap();
+            let ctx = Arc::new(Ctx::build(settings, None));
             if st.ctx.keys != ctx.keys {
                 web::reset_tokens();
             }
             st.ctx = ctx.clone();
-            (st.talk.clone(), st.watching.clone())
+            (ctx, st.talk.clone(), st.watching.clone())
         };
         if let Some(h) = self.watcher.lock().unwrap().take() {
             h.abort();
@@ -458,6 +460,9 @@ impl SpotifyPlugin {
             if let Some(h) = server.take() {
                 h.abort();
             }
+            if let Some(h) = self.names.lock().unwrap().take() {
+                h.abort();
+            }
             return;
         }
         if server.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -467,6 +472,18 @@ impl SpotifyPlugin {
         match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
             Ok((_, h)) => {
                 *server = Some(h);
+                // Имя пользователя для страницы: в фоне, раз в 10 минут; `GET /` в Spotify не ходит.
+                let lg = self.login.clone();
+                let n = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        lg.refresh_name().await;
+                        tokio::time::sleep(login::NAME_REFRESH).await;
+                    }
+                });
+                if let Some(old) = self.names.lock().unwrap().replace(n) {
+                    old.abort();
+                }
                 eprintln!("{}", login::startup_line(login::pick_lan_ip(&login::interfaces()), login::PORT));
             }
             Err(e) => eprintln!("spotify-плагин: страница входа не запустилась: {e}"),
@@ -505,6 +522,9 @@ impl Plugin for SpotifyPlugin {
 
     fn stop(&self) {
         if let Some(h) = self.server.lock().unwrap().take() {
+            h.abort();
+        }
+        if let Some(h) = self.names.lock().unwrap().take() {
             h.abort();
         }
         if let Some(h) = self.watcher.lock().unwrap().take() {

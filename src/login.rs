@@ -21,12 +21,13 @@ pub const AUTHORIZE: &str = "https://accounts.spotify.com/authorize";
 pub const MAX_BODY: usize = 16 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const HANDLE_TIMEOUT: Duration = Duration::from_secs(40);
 const STATE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Свежее состояние входа используется повторно, чтобы GET не плодил записи.
-const STATE_REUSE: Duration = Duration::from_secs(10 * 60);
-const STATE_CAP: usize = 8;
-const NAME_TTL: Duration = Duration::from_secs(10 * 60);
+const STATE_REUSE: Duration = Duration::from_secs(5 * 60);
+const SESSION_CAP: usize = 16;
+/// Как часто фоновая задача проверяет имя пользователя в Spotify.
+pub const NAME_REFRESH: Duration = Duration::from_secs(10 * 60);
 const ME_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_CONNS: usize = 16;
 const MAX_FIELD: usize = 200;
@@ -117,9 +118,11 @@ pub enum PasteError {
     /// Spotify вернул `error=…` (например, пользователь нажал «Отмена»).
     Denied,
     NoCode,
+    /// Вставлен только код, без адреса: state не проверить.
+    Bare,
 }
 
-/// Код и `state` из адреса `http://127.0.0.1:8888/callback?code=…&state=…` либо просто код.
+/// Код и `state` из адреса `http://127.0.0.1:8888/callback?code=…&state=…`. Голый код не принимается.
 pub fn parse_pasted(input: &str) -> Result<Pasted, PasteError> {
     let t = input.trim();
     if t.is_empty() {
@@ -139,52 +142,124 @@ pub fn parse_pasted(input: &str) -> Result<Pasted, PasteError> {
         let state = form_get(&p, "state").trim();
         return Ok(Pasted { code: code.to_string(), state: (!state.is_empty()).then(|| state.to_string()) });
     }
-    let ok = t.len() >= 8 && t.len() <= 2048 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c));
-    if ok { Ok(Pasted { code: t.to_string(), state: None }) } else { Err(PasteError::NoCode) }
+    Err(PasteError::Bare)
 }
 
-/// Выданные `state` входа с временем выдачи.
+/// Сеанс браузера: `state` входа привязан к cookie.
+struct Session {
+    sid: String,
+    state: String,
+    issued: Instant,
+    /// Последнее использование (для вытеснения LRU).
+    used: Instant,
+}
+
+/// Сеансы входа, не более 16, вытесняются самые давние.
 #[derive(Default)]
-pub struct States {
-    list: Vec<(String, Instant)>,
+pub struct Sessions {
+    list: Vec<Session>,
 }
 
-impl States {
+impl Sessions {
     fn prune(&mut self, now: Instant) {
-        self.list.retain(|(_, t)| now.saturating_duration_since(*t) < STATE_TTL);
+        self.list.retain(|x| now.saturating_duration_since(x.issued) < STATE_TTL);
     }
 
-    /// Свежее состояние (младше 10 минут) или новое от `make`.
-    pub fn issue(&mut self, now: Instant, make: impl FnOnce() -> String) -> String {
+    /// `state` для сеанса `sid`: свежий (младше 5 минут) используется повторно, иначе новый.
+    /// Неизвестный или пустой `sid` — новый сеанс. Возвращает `(sid, state)`.
+    pub fn issue(&mut self, sid: Option<&str>, now: Instant, make: impl Fn() -> String) -> (String, String) {
         self.prune(now);
-        if let Some((s, _)) = self.list.iter().rev().find(|(_, t)| now.saturating_duration_since(*t) < STATE_REUSE) {
-            return s.clone();
+        if let Some(x) = sid.and_then(|id| self.list.iter_mut().find(|x| x.sid == id)) {
+            if now.saturating_duration_since(x.issued) >= STATE_REUSE {
+                x.state = make();
+                x.issued = now;
+            }
+            x.used = now;
+            return (x.sid.clone(), x.state.clone());
         }
-        let s = make();
-        self.list.push((s.clone(), now));
-        if self.list.len() > STATE_CAP {
-            self.list.remove(0);
+        let n = Session { sid: make(), state: make(), issued: now, used: now };
+        let out = (n.sid.clone(), n.state.clone());
+        self.list.push(n);
+        if self.list.len() > SESSION_CAP {
+            if let Some(i) = self.list.iter().enumerate().min_by_key(|(_, x)| x.used).map(|(i, _)| i) {
+                self.list.remove(i);
+            }
         }
-        s
+        out
     }
 
-    pub fn is_valid(&mut self, state: &str, now: Instant) -> bool {
+    /// `state` из адреса принадлежит именно этому сеансу и ещё действует.
+    pub fn check(&mut self, sid: &str, state: &str, now: Instant) -> bool {
         self.prune(now);
-        self.list.iter().any(|(s, _)| s == state)
+        self.list.iter().any(|x| x.sid == sid && x.state == state)
     }
 
-    /// Есть ли хоть одно действующее окно входа (для кода без `state`).
-    pub fn any_valid(&mut self, now: Instant) -> bool {
-        self.prune(now);
-        !self.list.is_empty()
-    }
-
-    pub fn remove(&mut self, state: &str) {
-        self.list.retain(|(s, _)| s != state);
+    pub fn remove(&mut self, sid: &str) {
+        self.list.retain(|x| x.sid != sid);
     }
 
     pub fn clear(&mut self) {
         self.list.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+}
+
+/// Значение cookie `sid`, если оно похоже на наш идентификатор (32 hex-символа).
+pub fn session_from_cookie(header: Option<&str>) -> Option<String> {
+    header?
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| *k == "sid")
+        .map(|(_, v)| v.trim())
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_string)
+}
+
+/// `Host` годится: IP-адрес (IPv4 или IPv6 в скобках) или имя `*.local`, с необязательным портом.
+/// Так DNS-rebinding с чужим именем не проходит.
+pub fn host_ok(host: &str) -> bool {
+    let h = host.trim();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else { return false };
+        if !(tail.is_empty() || (tail.starts_with(':') && tail[1..].bytes().all(|b| b.is_ascii_digit()) && tail.len() > 1)) {
+            return false;
+        }
+        return addr.parse::<std::net::Ipv6Addr>().is_ok();
+    } else {
+        match h.split_once(':') {
+            Some((n, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => n,
+            Some(_) => return false,
+            None => h,
+        }
+    };
+    if name.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let l = name.to_ascii_lowercase();
+    l.len() > 6
+        && l.ends_with(".local")
+        && l[..l.len() - 6].split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Источник POST-запроса совпадает с `Host`: нужен `Origin`, иначе `Referer`.
+pub fn origin_ok(host: &str, origin: Option<&str>, referer: Option<&str>) -> bool {
+    let own = format!("http://{}", host.trim());
+    match (origin, referer) {
+        (Some(o), _) => o.trim().eq_ignore_ascii_case(&own),
+        (None, Some(r)) => {
+            let r = r.trim();
+            r.len() >= own.len()
+                && r[..own.len()].eq_ignore_ascii_case(&own)
+                && matches!(r.as_bytes().get(own.len()), None | Some(b'/' | b'?' | b'#'))
+        }
+        (None, None) => false,
     }
 }
 
@@ -369,6 +444,8 @@ async fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
 pub struct Response {
     pub status: u16,
     pub body: String,
+    /// Значение для `Set-Cookie`.
+    pub cookie: Option<String>,
 }
 
 fn reason(status: u16) -> &'static str {
@@ -390,16 +467,17 @@ fn reason(status: u16) -> &'static str {
 
 impl Response {
     pub fn plain(status: u16, text: &str) -> Response {
-        Response { status, body: format!("<!doctype html><meta charset=utf-8><title>{status}</title><p>{}", html_escape(text)) }
+        Response { status, cookie: None, body: format!("<!doctype html><meta charset=utf-8><title>{status}</title><p>{}", html_escape(text)) }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let body = if self.status == 204 { "" } else { &self.body };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
             self.status,
             reason(self.status),
-            body.len()
+            body.len(),
+            self.cookie.as_ref().map(|c| format!("Set-Cookie: sid={c}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900\r\n")).unwrap_or_default()
         );
         let mut v = head.into_bytes();
         v.extend_from_slice(body.as_bytes());
@@ -416,11 +494,19 @@ pub enum Flash {
     Err(String),
 }
 
+/// Что известно об имени пользователя (из кэша, без запросов к Spotify).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Who {
+    Known(String),
+    Unknown,
+    Failed,
+}
+
 pub struct View {
     pub csrf: String,
     pub flash: Flash,
-    /// `None` — токена нет; `Some(Ok(имя))`; `Some(Err(_))` — токен есть, проверить не удалось.
-    pub logged: Option<Result<String, ()>>,
+    /// `None` — токена нет.
+    pub logged: Option<Who>,
     pub keys: Keys,
     pub sources: Sources,
     pub authorize: Option<String>,
@@ -455,8 +541,9 @@ pub fn render(v: &View) -> String {
     o.push_str("<section>");
     match &v.logged {
         None => o.push_str("<p class=bad><b>Spotify: вход не выполнен</b></p>"),
-        Some(Ok(name)) => o.push_str(&format!("<p class=ok><b>Spotify: вход выполнен ({})</b></p>", e(name))),
-        Some(Err(())) => o.push_str("<p class=bad><b>Spotify: токен сохранён, но проверить вход не удалось</b></p>"),
+        Some(Who::Known(name)) => o.push_str(&format!("<p class=ok><b>Spotify: вход выполнен ({})</b></p>", e(name))),
+        Some(Who::Unknown) => o.push_str("<p class=ok><b>Spotify: вход выполнен</b></p>"),
+        Some(Who::Failed) => o.push_str("<p class=bad><b>Spotify: токен сохранён, но проверить вход не удалось</b></p>"),
     }
     if v.keys.can_search() {
         o.push_str("<p>Ключи приложения: <span class=ok>заданы</span></p>");
@@ -518,8 +605,8 @@ pub struct Login {
     data_dir: PathBuf,
     base: Base,
     csrf: String,
-    states: Mutex<States>,
-    name: Mutex<Option<(String, Instant)>>,
+    sessions: Mutex<Sessions>,
+    name: Mutex<Option<(Result<String, ()>, Instant)>>,
     on_change: OnChange,
 }
 
@@ -531,7 +618,7 @@ impl Login {
             data_dir,
             base,
             csrf: random_hex(16),
-            states: Mutex::new(States::default()),
+            sessions: Mutex::new(Sessions::default()),
             name: Mutex::new(None),
             on_change,
         }
@@ -557,54 +644,78 @@ impl Login {
 
     fn changed(&self) {
         *self.name.lock().unwrap() = None;
-        let s = self.settings.lock().unwrap().clone();
+        // Замок настроек держим на время пересборки: `configure` не вклинится со старым снимком.
+        let s = self.settings.lock().unwrap();
         (self.on_change)(&s);
     }
 
-    async fn who(&self, keys: &Keys) -> Result<String, ()> {
-        if let Some((n, t)) = self.name.lock().unwrap().as_ref() {
-            if t.elapsed() < NAME_TTL {
-                return Ok(n.clone());
-            }
+    /// Имя из кэша; к Spotify не обращается.
+    fn who(&self, keys: &Keys) -> Option<Who> {
+        if !keys.has_user() {
+            return None;
         }
-        let r = tokio::time::timeout(ME_TIMEOUT, web::me_name(keys, &self.base, &self.store())).await;
-        match r {
-            Ok(Ok(n)) => {
-                *self.name.lock().unwrap() = Some((n.clone(), Instant::now()));
-                Ok(n)
-            }
-            _ => Err(()),
-        }
+        Some(match self.name.lock().unwrap().as_ref() {
+            Some((Ok(n), _)) => Who::Known(n.clone()),
+            Some((Err(()), _)) => Who::Failed,
+            None => Who::Unknown,
+        })
     }
 
-    async fn page(&self, flash: Flash, now: Instant) -> Response {
+    /// Спрашивает у Spotify имя пользователя и кэширует результат, в том числе неудачу.
+    /// Вызывается фоновой задачей не чаще раза в `NAME_REFRESH`, а не из `GET /`.
+    pub async fn refresh_name(&self) {
+        let (keys, _) = self.keys_now();
+        if !keys.has_user() {
+            return;
+        }
+        let r = tokio::time::timeout(ME_TIMEOUT, web::me_name(&keys, &self.base, &self.store())).await;
+        let v = match r {
+            Ok(Ok(n)) => Ok(n),
+            _ => Err(()),
+        };
+        *self.name.lock().unwrap() = Some((v, Instant::now()));
+    }
+
+    fn page(&self, flash: Flash, now: Instant, sid: Option<&str>) -> Response {
         let (keys, sources) = self.keys_now();
-        let logged = if keys.has_user() { Some(self.who(&keys).await) } else { None };
+        let logged = self.who(&keys);
+        let mut cookie = None;
         let authorize = (!keys.client_id.is_empty()).then(|| {
-            let state = self.states.lock().unwrap().issue(now, || random_hex(16));
+            let (id, state) = self.sessions.lock().unwrap().issue(sid, now, || random_hex(16));
+            cookie = Some(id);
             authorize_url(&keys.client_id, &state)
         });
         let (pid, psec) = keys::load_creds(&self.data_dir);
         let can_logout = !pid.is_empty() || !psec.is_empty() || !keys::page_token(&self.store()).is_empty();
         let v = View { csrf: self.csrf.clone(), flash, logged, keys, sources, authorize, can_logout };
-        Response { status: 200, body: render(&v) }
+        Response { status: 200, body: render(&v), cookie }
     }
 
     pub async fn handle(&self, req: &Request, now: Instant) -> Response {
+        // Защита от DNS-rebinding: имя хоста должно быть IP-адресом или `*.local`.
+        if !req.header("host").is_some_and(host_ok) {
+            return Response::plain(403, "Откройте страницу по IP-адресу колонки.");
+        }
+        let sid = session_from_cookie(req.header("cookie"));
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/") => self.page(Flash::None, now).await,
-            ("GET", "/favicon.ico") => Response { status: 204, body: String::new() },
+            ("GET", "/") => self.page(Flash::None, now, sid.as_deref()),
+            ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None },
             ("POST", "/creds" | "/code" | "/logout") => {
+                // Форма должна прийти с этой же страницы.
+                let host = req.header("host").unwrap_or("");
+                if !origin_ok(host, req.header("origin"), req.header("referer")) {
+                    return Response::plain(403, "Запрос пришёл не с этой страницы.");
+                }
                 let form = parse_form(&String::from_utf8_lossy(&req.body));
                 if !csrf_ok(&self.csrf, form_get(&form, "csrf")) {
                     return Response::plain(403, "Форма устарела. Обновите страницу и попробуйте ещё раз.");
                 }
                 let flash = match req.path.as_str() {
                     "/creds" => self.save_creds(&form),
-                    "/code" => self.exchange(&form, now).await,
+                    "/code" => self.exchange(&form, now, sid.as_deref()).await,
                     _ => self.logout(),
                 };
-                self.page(flash, now).await
+                self.page(flash, now, sid.as_deref())
             }
             (_, "/" | "/favicon.ico" | "/creds" | "/code" | "/logout") => Response::plain(405, "Метод не поддерживается."),
             _ => Response::plain(404, "Страница не найдена."),
@@ -636,7 +747,7 @@ impl Login {
         }
     }
 
-    async fn exchange(&self, form: &[(String, String)], now: Instant) -> Flash {
+    async fn exchange(&self, form: &[(String, String)], now: Instant, sid: Option<&str>) -> Flash {
         let (keys, src) = self.keys_now();
         if !keys.can_search() {
             return Flash::Err("Сначала сохраните ключи приложения (шаг 1).".into());
@@ -645,20 +756,16 @@ impl Login {
             Ok(p) => p,
             Err(PasteError::Empty) => return Flash::Err("Вставьте адрес страницы, которая не загрузилась.".into()),
             Err(PasteError::Denied) => return Flash::Err("Вход отменён в Spotify. Начните заново с шага 2.".into()),
+            Err(PasteError::Bare) => return Flash::Err("Вставьте адрес целиком, вместе с https://… (или http://127.0.0.1:8888/callback?code=…), а не только код.".into()),
             Err(PasteError::NoCode) => {
                 return Flash::Err("В адресе не нашёл код. Скопируйте всю строку целиком, она начинается с http://127.0.0.1:8888/callback".into());
             }
         };
         let stale = || Flash::Err("Вход устарел или начат не здесь. Нажмите «Войти через Spotify» ещё раз (шаг 2).".into());
-        {
-            let mut st = self.states.lock().unwrap();
-            let ok = match &pasted.state {
-                Some(s) => st.is_valid(s, now),
-                None => st.any_valid(now),
-            };
-            if !ok {
-                return stale();
-            }
+        // `state` из адреса должен принадлежать сеансу этого браузера (cookie).
+        let (Some(sid), Some(state)) = (sid, pasted.state.as_deref()) else { return stale() };
+        if !self.sessions.lock().unwrap().check(sid, state, now) {
+            return stale();
         }
         let ex = match web::exchange_code(&self.base, &keys, &pasted.code, REDIRECT_URI).await {
             Ok(ex) => ex,
@@ -670,10 +777,7 @@ impl Login {
                 return Flash::Err(format!("Spotify не принял запрос ({e}). Проверьте Client ID и Client Secret и попробуйте ещё раз."));
             }
         };
-        match &pasted.state {
-            Some(s) => self.states.lock().unwrap().remove(s),
-            None => self.states.lock().unwrap().clear(),
-        }
+        self.sessions.lock().unwrap().remove(sid);
         if keys::save_page_token(&self.store(), &ex.refresh, src.refresh_token == Source::Panel).is_err() {
             eprintln!("spotify-плагин: не удалось сохранить токен со страницы входа");
             return Flash::Err("Не удалось сохранить токен на колонке.".into());
@@ -687,7 +791,7 @@ impl Login {
         };
         match web::me_with_access(&self.base, &ex.access).await {
             Ok(name) => {
-                *self.name.lock().unwrap() = Some((name.clone(), Instant::now()));
+                *self.name.lock().unwrap() = Some((Ok(name.clone()), Instant::now()));
                 Flash::Ok(format!("Готово! Вход выполнен как {name}.{tail}"))
             }
             Err(_) => Flash::Ok(format!("Готово! Вход выполнен.{tail}")),
@@ -696,7 +800,7 @@ impl Login {
 
     fn logout(&self) -> Flash {
         keys::clear_page(&self.data_dir);
-        self.states.lock().unwrap().clear();
+        self.sessions.lock().unwrap().clear();
         self.changed();
         Flash::Ok("Готово: ключи и токен, сохранённые этой страницей, удалены.".into())
     }
@@ -781,40 +885,103 @@ mod tests {
     }
 
     #[test]
-    fn parses_bare_code_and_rejects_junk() {
-        assert_eq!(parse_pasted("AQBx-12_34abcdef").unwrap(), Pasted { code: "AQBx-12_34abcdef".into(), state: None });
+    fn bare_code_and_junk_are_rejected() {
+        assert_eq!(parse_pasted("AQBx-12_34abcdef"), Err(PasteError::Bare));
         assert_eq!(parse_pasted("   "), Err(PasteError::Empty));
         assert_eq!(parse_pasted("http://127.0.0.1:8888/callback?error=access_denied&state=x"), Err(PasteError::Denied));
         assert_eq!(parse_pasted("http://127.0.0.1:8888/callback"), Err(PasteError::NoCode));
         assert_eq!(parse_pasted("http://127.0.0.1:8888/callback?state=x"), Err(PasteError::NoCode));
-        assert_eq!(parse_pasted("не код"), Err(PasteError::NoCode));
-        assert_eq!(parse_pasted("short"), Err(PasteError::NoCode));
+        assert_eq!(parse_pasted("не код"), Err(PasteError::Bare));
     }
 
     #[test]
-    fn state_validation_and_expiry() {
+    fn session_state_is_bound_to_cookie_and_expires() {
         let t0 = Instant::now();
-        let mut st = States::default();
-        let s = st.issue(t0, || "S1".into());
-        assert_eq!(s, "S1");
-        assert!(st.is_valid("S1", t0));
-        assert!(!st.is_valid("other", t0));
-        assert!(st.any_valid(t0));
-        // Свежее состояние используется повторно.
-        assert_eq!(st.issue(t0 + Duration::from_secs(60), || "S2".into()), "S1");
-        // Ещё действует на 14-й минуте, на 16-й — нет.
-        assert!(st.is_valid("S1", t0 + Duration::from_secs(14 * 60)));
-        assert!(!st.is_valid("S1", t0 + Duration::from_secs(16 * 60)));
-        assert!(!st.any_valid(t0 + Duration::from_secs(16 * 60)));
-        // После 10 минут выдаётся новое.
-        let mut st = States::default();
-        st.issue(t0, || "A".into());
-        assert_eq!(st.issue(t0 + Duration::from_secs(11 * 60), || "B".into()), "B");
-        assert!(st.is_valid("A", t0 + Duration::from_secs(11 * 60)));
-        st.remove("A");
-        assert!(!st.is_valid("A", t0 + Duration::from_secs(11 * 60)));
-        st.clear();
-        assert!(!st.any_valid(t0));
+        let n = std::cell::Cell::new(0);
+        let make = || {
+            n.set(n.get() + 1);
+            format!("{:032x}", n.get())
+        };
+        let mut ss = Sessions::default();
+        let (sid, st) = ss.issue(None, t0, &make);
+        assert!(ss.check(&sid, &st, t0));
+        // Чужой сеанс с верным state и свой сеанс с чужим state не проходят.
+        assert!(!ss.check("other", &st, t0));
+        assert!(!ss.check(&sid, "other", t0));
+        // Тот же сеанс получает тот же state, пока он свежий (< 5 минут).
+        assert_eq!(ss.issue(Some(&sid), t0 + Duration::from_secs(60), &make), (sid.clone(), st.clone()));
+        // Позже — новый state в том же сеансе; старый уже не годится.
+        let t1 = t0 + Duration::from_secs(6 * 60);
+        let (sid2, st2) = ss.issue(Some(&sid), t1, &make);
+        assert_eq!(sid2, sid);
+        assert_ne!(st2, st);
+        assert!(!ss.check(&sid, &st, t1) && ss.check(&sid, &st2, t1));
+        // Истекает через 15 минут после выдачи.
+        assert!(ss.check(&sid, &st2, t1 + Duration::from_secs(14 * 60)));
+        assert!(!ss.check(&sid, &st2, t1 + Duration::from_secs(16 * 60)));
+        assert!(ss.is_empty() || ss.len() <= 1);
+        ss.remove(&sid);
+        assert!(!ss.check(&sid, &st2, t1));
+    }
+
+    #[test]
+    fn sessions_are_capped_with_lru_eviction() {
+        let t0 = Instant::now();
+        let n = std::cell::Cell::new(0u64);
+        let make = || {
+            n.set(n.get() + 1);
+            format!("{:032x}", n.get())
+        };
+        let mut ss = Sessions::default();
+        let (first, first_state) = ss.issue(None, t0, &make);
+        let mut ids = Vec::new();
+        for i in 1..16u64 {
+            ids.push(ss.issue(None, t0 + Duration::from_secs(i), &make).0);
+        }
+        assert_eq!(ss.len(), 16);
+        // Первый сеанс использовали недавно, поэтому вытесняется следующий по давности.
+        ss.issue(Some(&first), t0 + Duration::from_secs(20), &make);
+        ss.issue(None, t0 + Duration::from_secs(21), &make);
+        assert_eq!(ss.len(), 16);
+        assert!(ss.check(&first, &first_state, t0 + Duration::from_secs(22)));
+        assert!(!ss.check(&ids[0], &make(), t0 + Duration::from_secs(22)));
+        assert!(!ss.list.iter().any(|x| x.sid == ids[0]));
+    }
+
+    #[test]
+    fn cookie_parsing() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(session_from_cookie(Some(&format!("a=b; sid={id}; c=d"))).as_deref(), Some(id));
+        assert_eq!(session_from_cookie(Some("sid=short")), None);
+        assert_eq!(session_from_cookie(Some(&format!("sid={id}zz"))), None);
+        assert_eq!(session_from_cookie(None), None);
+    }
+
+    #[test]
+    fn host_must_be_ip_or_dot_local() {
+        for ok in ["192.168.1.5", "192.168.1.5:8899", "127.0.0.1:8899", "[::1]:8899", "[fe80::1]", "speaker.local", "Speaker-1.local:8899", "a.b.local"] {
+            assert!(host_ok(ok), "{ok}");
+        }
+        for bad in ["", "evil.example", "evil.example:8899", "192.168.1.5.evil.com", "local", ".local", "x..local", "localhost", "192.168.1.5:", "[::1", "[::1]x", "[zz]", "a.local.evil.com", "192.168.1.5:80a"] {
+            assert!(!host_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn post_origin_must_match_host() {
+        let h = "192.168.1.5:8899";
+        assert!(origin_ok(h, Some("http://192.168.1.5:8899"), None));
+        assert!(origin_ok(h, None, Some("http://192.168.1.5:8899/")));
+        assert!(origin_ok(h, None, Some("http://192.168.1.5:8899/?x=1")));
+        assert!(!origin_ok(h, None, None), "neither header");
+        assert!(!origin_ok(h, Some("http://evil.example"), None));
+        assert!(!origin_ok(h, Some("null"), None));
+        assert!(!origin_ok(h, Some("http://192.168.1.5:8899.evil.com"), None));
+        assert!(!origin_ok(h, Some("https://192.168.1.5:8899"), None));
+        // Origin главнее Referer.
+        assert!(!origin_ok(h, Some("http://evil.example"), Some("http://192.168.1.5:8899/")));
+        assert!(!origin_ok(h, None, Some("http://192.168.1.5:8899.evil.com/")));
+        assert!(!origin_ok(h, None, Some("http://192.168.1.5:88990/")));
     }
 
     #[test]
@@ -882,7 +1049,7 @@ mod tests {
         assert!(u.ends_with("state=st%261"));
     }
 
-    fn view(name: Option<Result<String, ()>>) -> View {
+    fn view(name: Option<Who>) -> View {
         View {
             csrf: "csrf-token".into(),
             flash: Flash::Ok("<b>x</b>".into()),
@@ -901,7 +1068,7 @@ mod tests {
 
     #[test]
     fn page_escapes_and_hides_secrets() {
-        let html = render(&view(Some(Ok("<script>alert(1)</script>".into()))));
+        let html = render(&view(Some(Who::Known("<script>alert(1)</script>".into()))));
         assert!(!html.contains("<script>alert"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<b>x</b>"));
@@ -915,6 +1082,8 @@ mod tests {
         assert!(html.contains("&amp;state=st%22%3C1"));
         assert!(!html.contains("state=st\"<1"));
         assert!(render(&view(None)).contains("Spotify: вход не выполнен"));
+        assert!(render(&view(Some(Who::Unknown))).contains("Spotify: вход выполнен</b>"));
+        assert!(render(&view(Some(Who::Failed))).contains("проверить вход не удалось"));
     }
 
     #[test]
@@ -956,6 +1125,9 @@ mod tests {
     fn response_has_no_store_and_security_headers() {
         let r = Response::plain(403, "x").to_bytes();
         let t = String::from_utf8(r).unwrap();
+        assert!(!t.contains("Set-Cookie"));
+        let c = Response { status: 200, body: String::new(), cookie: Some("abc".into()) };
+        assert!(String::from_utf8(c.to_bytes()).unwrap().contains("Set-Cookie: sid=abc; HttpOnly; SameSite=Strict; Path=/;"));
         assert!(t.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(t.contains("Cache-Control: no-store\r\n"));
         assert!(t.contains("Content-Security-Policy: default-src 'none'"));
