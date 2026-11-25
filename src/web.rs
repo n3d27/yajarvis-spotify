@@ -45,7 +45,7 @@ pub fn search_types(kind: Kind) -> &'static str {
     }
 }
 
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -220,6 +220,64 @@ async fn user_token(keys: &Keys, base: &Base, store_path: &Path) -> Result<Strin
     Err(last)
 }
 
+/// Ответ обмена кода авторизации.
+pub struct Exchange {
+    pub access: String,
+    pub refresh: String,
+}
+
+/// Обмен кода со страницы входа на токены. Ошибка — короткая причина без секретов.
+pub async fn exchange_code(base: &Base, keys: &Keys, code: &str, redirect_uri: &str) -> Result<Exchange, String> {
+    let url = format!("{}/api/token", base.accounts);
+    let auth = basic_auth(&keys.client_id, &keys.client_secret);
+    let (code, redirect) = (code.to_string(), redirect_uri.to_string());
+    let r = blocking(move || {
+        http(
+            "POST",
+            &url,
+            &auth,
+            Some(&[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", &redirect)]),
+        )
+    })
+    .await??;
+    if !(200..300).contains(&r.status) {
+        return Err(if is_invalid_grant(r.status, &r.body) { "invalid_grant".into() } else { format!("HTTP {}", r.status) });
+    }
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
+    let t = parse_token(&v)?;
+    let refresh = t.rotated.ok_or_else(|| "в ответе нет refresh-токена".to_string())?;
+    Ok(Exchange { access: t.access, refresh })
+}
+
+/// Имя пользователя для показа: `display_name`, иначе `id`.
+pub fn parse_display_name(v: &Value) -> Option<String> {
+    ["display_name", "id"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn me_reply(r: Reply) -> Result<String, String> {
+    if !(200..300).contains(&r.status) {
+        return Err(format!("HTTP {}", r.status));
+    }
+    let v: Value = serde_json::from_str(&r.body).map_err(|_| "ответ не разобрать".to_string())?;
+    parse_display_name(&v).ok_or_else(|| "нет имени".to_string())
+}
+
+/// `GET /v1/me` с уже полученным access-токеном.
+pub async fn me_with_access(base: &Base, access: &str) -> Result<String, String> {
+    let (u, auth) = (format!("{}/v1/me", base.api), format!("Bearer {access}"));
+    me_reply(blocking(move || http("GET", &u, &auth, None)).await??)
+}
+
+/// `GET /v1/me` от имени сохранённого пользователя.
+pub async fn me_name(keys: &Keys, base: &Base, store_path: &Path) -> Result<String, String> {
+    me_reply(user_call(keys, base, store_path, "GET", format!("{}/v1/me", base.api)).await?)
+}
+
 pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
     search_at(&Base::default(), keys, query, kind).await
 }
@@ -364,6 +422,13 @@ mod tests {
         assert!(is_invalid_grant(400, r#"{"error":"invalid_grant"}"#));
         assert!(!is_invalid_grant(400, r#"{"error":"invalid_client"}"#));
         assert!(!is_invalid_grant(500, ""));
+    }
+
+    #[test]
+    fn display_name_falls_back_to_id() {
+        assert_eq!(parse_display_name(&json!({"display_name":"Аня","id":"x"})).unwrap(), "Аня");
+        assert_eq!(parse_display_name(&json!({"display_name":" ","id":"x"})).unwrap(), "x");
+        assert!(parse_display_name(&json!({})).is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@ async fn init_then_command_then_shutdown() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = child.stdout.take().unwrap();
 
-    write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{}}})).await.unwrap();
+    write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 1);
     assert!(reply["result"]["tools"].is_array());
@@ -81,7 +81,7 @@ mod harness {
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
         std::fs::write(root.join("jarvisd.log"), "").unwrap();
-        let mut settings = json!({"soloist_dir": sdir, "pause_on_talk": false, "liked_uri": "spotify:user:fake:collection"});
+        let mut settings = json!({"soloist_dir": sdir, "pause_on_talk": false, "login_page": false, "liked_uri": "spotify:user:fake:collection"});
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
@@ -368,9 +368,12 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["api"], 1);
     assert_eq!(m["provides"], serde_json::json!(["tools", "commands"]));
     let keys: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, ["client_id", "client_secret", "refresh_token", "liked_uri", "soloist_dir", "pause_on_talk"]);
+    assert_eq!(keys, ["client_id", "client_secret", "refresh_token", "liked_uri", "soloist_dir", "pause_on_talk", "login_page"]);
     let types: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["type"].as_str().unwrap()).collect();
-    assert_eq!(types, ["text", "password", "password", "text", "text", "bool"]);
+    assert_eq!(types, ["text", "password", "password", "text", "text", "bool", "bool"]);
     assert_eq!(m["settings"][4]["default"], "/data/opt/soloist");
     assert_eq!(m["settings"][5]["default"], true);
+    assert_eq!(m["settings"][6]["default"], true);
+    assert_eq!(m["version"], "0.2.0");
+    assert!(m["description"].as_str().unwrap().contains("8899"));
 }

@@ -1,0 +1,963 @@
+//! Страница входа в Spotify: маленький HTTP/1.1-сервер на tokio, доступный только из домашней сети.
+//! Открывается с телефона: `http://<ip колонки>:8899`. Секреты, коды и токены на страницу
+//! и в журнал не попадают.
+
+use crate::keys::{self, Keys, Source, Sources};
+use crate::web::{self, Base, enc};
+use serde_json::{Map, Value};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+pub const PORT: u16 = 8899;
+pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
+pub const SCOPE: &str = "user-library-read user-library-modify user-read-private";
+pub const AUTHORIZE: &str = "https://accounts.spotify.com/authorize";
+/// Предел тела запроса.
+pub const MAX_BODY: usize = 16 * 1024;
+const MAX_HEAD: usize = 8 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const STATE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Свежее состояние входа используется повторно, чтобы GET не плодил записи.
+const STATE_REUSE: Duration = Duration::from_secs(10 * 60);
+const STATE_CAP: usize = 8;
+const NAME_TTL: Duration = Duration::from_secs(10 * 60);
+const ME_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_CONNS: usize = 16;
+const MAX_FIELD: usize = 200;
+
+// ---------- чистые функции ----------
+
+pub fn html_escape(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// Клиент из домашней сети: частный, loopback или link-local адрес (в том числе IPv4 в IPv6).
+pub fn is_lan(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local(),
+        IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() {
+                return is_lan(IpAddr::V4(v4));
+            }
+            let first = a.segments()[0];
+            a.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Раскодирует `%XX` и `+`.
+pub fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut o = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => o.push(b' '),
+            b'%' if i + 2 < b.len() && hex_val(b[i + 1]).is_some() && hex_val(b[i + 2]).is_some() => {
+                o.push(hex_val(b[i + 1]).unwrap() << 4 | hex_val(b[i + 2]).unwrap());
+                i += 2;
+            }
+            c => o.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&o).into_owned()
+}
+
+pub fn parse_form(s: &str) -> Vec<(String, String)> {
+    s.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (url_decode(k), url_decode(v))
+        })
+        .collect()
+}
+
+fn form_get<'a>(f: &'a [(String, String)], k: &str) -> &'a str {
+    f.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+/// Что вставил пользователь.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pasted {
+    pub code: String,
+    pub state: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasteError {
+    Empty,
+    /// Spotify вернул `error=…` (например, пользователь нажал «Отмена»).
+    Denied,
+    NoCode,
+}
+
+/// Код и `state` из адреса `http://127.0.0.1:8888/callback?code=…&state=…` либо просто код.
+pub fn parse_pasted(input: &str) -> Result<Pasted, PasteError> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Err(PasteError::Empty);
+    }
+    if t.contains("://") || t.contains('?') || t.contains("code=") || t.contains("error=") {
+        let q = t.split_once('?').map(|(_, q)| q).unwrap_or(t);
+        let q = q.split('#').next().unwrap_or("");
+        let p = parse_form(q);
+        if !form_get(&p, "error").is_empty() {
+            return Err(PasteError::Denied);
+        }
+        let code = form_get(&p, "code").trim();
+        if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_whitespace) {
+            return Err(PasteError::NoCode);
+        }
+        let state = form_get(&p, "state").trim();
+        return Ok(Pasted { code: code.to_string(), state: (!state.is_empty()).then(|| state.to_string()) });
+    }
+    let ok = t.len() >= 8 && t.len() <= 2048 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.~".contains(c));
+    if ok { Ok(Pasted { code: t.to_string(), state: None }) } else { Err(PasteError::NoCode) }
+}
+
+/// Выданные `state` входа с временем выдачи.
+#[derive(Default)]
+pub struct States {
+    list: Vec<(String, Instant)>,
+}
+
+impl States {
+    fn prune(&mut self, now: Instant) {
+        self.list.retain(|(_, t)| now.saturating_duration_since(*t) < STATE_TTL);
+    }
+
+    /// Свежее состояние (младше 10 минут) или новое от `make`.
+    pub fn issue(&mut self, now: Instant, make: impl FnOnce() -> String) -> String {
+        self.prune(now);
+        if let Some((s, _)) = self.list.iter().rev().find(|(_, t)| now.saturating_duration_since(*t) < STATE_REUSE) {
+            return s.clone();
+        }
+        let s = make();
+        self.list.push((s.clone(), now));
+        if self.list.len() > STATE_CAP {
+            self.list.remove(0);
+        }
+        s
+    }
+
+    pub fn is_valid(&mut self, state: &str, now: Instant) -> bool {
+        self.prune(now);
+        self.list.iter().any(|(s, _)| s == state)
+    }
+
+    /// Есть ли хоть одно действующее окно входа (для кода без `state`).
+    pub fn any_valid(&mut self, now: Instant) -> bool {
+        self.prune(now);
+        !self.list.is_empty()
+    }
+
+    pub fn remove(&mut self, state: &str) {
+        self.list.retain(|(s, _)| s != state);
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+}
+
+fn csrf_ok(expected: &str, got: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), got.as_bytes());
+    a.len() == b.len() && !a.is_empty() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut b = vec![0u8; bytes];
+    let got = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok();
+    if !got {
+        // Запасной вариант: хеш времени, pid и адреса стека.
+        let seed = format!(
+            "{:?}{}{:p}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+            std::process::id(),
+            &b
+        );
+        let h = Sha256::digest(seed.as_bytes());
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = h[i % h.len()];
+        }
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Первые 4 символа и многоточие.
+pub fn mask(s: &str) -> String {
+    if s.chars().count() <= 4 { "…".into() } else { format!("{}…", s.chars().take(4).collect::<String>()) }
+}
+
+pub fn authorize_url(client_id: &str, state: &str) -> String {
+    format!(
+        "{AUTHORIZE}?client_id={}&response_type=code&redirect_uri={}&scope={}&show_dialog=true&state={}",
+        enc(client_id),
+        enc(REDIRECT_URI),
+        enc(SCOPE),
+        enc(state)
+    )
+}
+
+/// Лучший IPv4 колонки в домашней сети: сначала wlan, затем проводной, затем любой частный.
+pub fn pick_lan_ip(ifs: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    let rank = |name: &str, ip: &Ipv4Addr| -> Option<u8> {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || !ip.is_private() {
+            return None;
+        }
+        Some(if name.starts_with("wlan") || name.starts_with("wl") {
+            0
+        } else if name.starts_with("eth") || name.starts_with("en") {
+            1
+        } else {
+            2
+        })
+    };
+    ifs.iter().filter_map(|(n, ip)| rank(n, ip).map(|r| (r, *ip))).min_by_key(|(r, _)| *r).map(|(_, ip)| ip)
+}
+
+/// IPv4-адреса интерфейсов (`getifaddrs`).
+pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let a = &*cur;
+            if !a.ifa_addr.is_null() && (*a.ifa_addr).sa_family as i32 == libc::AF_INET {
+                let sin = &*(a.ifa_addr as *const libc::sockaddr_in);
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name = std::ffi::CStr::from_ptr(a.ifa_name).to_string_lossy().into_owned();
+                out.push((name, ip));
+            }
+            cur = a.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+/// Строка журнала при запуске.
+pub fn startup_line(ip: Option<Ipv4Addr>, port: u16) -> String {
+    match ip {
+        Some(ip) => format!("spotify-плагин: страница входа — http://{ip}:{port}"),
+        None => format!("spotify-плагин: страница входа — http://<ip колонки>:{port}"),
+    }
+}
+
+// ---------- запрос и ответ ----------
+
+#[derive(Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// Разбор строки запроса и заголовков. Ошибка — код статуса.
+pub fn parse_head(head: &str) -> Result<(String, String, Vec<(String, String)>), u16> {
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut p = first.split(' ');
+    let (method, target, version) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or(""));
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") || p.next().is_some() {
+        return Err(400);
+    }
+    let path = target.split(['?', '#']).next().unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    for l in lines.filter(|l| !l.is_empty()) {
+        let (k, v) = l.split_once(':').ok_or(400u16)?;
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    Ok((method.to_string(), path, headers))
+}
+
+/// Длина тела из заголовка: проверка предела до чтения тела.
+pub fn check_body_len(headers: &[(String, String)]) -> Result<usize, u16> {
+    if headers.iter().any(|(k, _)| k == "transfer-encoding") {
+        return Err(501);
+    }
+    let v = headers.iter().find(|(k, _)| k == "content-length").map(|(_, v)| v.as_str());
+    match v {
+        None => Err(411),
+        Some(v) => {
+            let n: usize = v.trim().parse().map_err(|_| 400u16)?;
+            if n > MAX_BODY { Err(413) } else { Ok(n) }
+        }
+    }
+}
+
+async fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(431);
+        }
+        let n = s.read(&mut chunk).await.map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..end]).map_err(|_| 400u16)?.to_string();
+    let (method, path, headers) = parse_head(&head)?;
+    let mut body = buf[end + 4..].to_vec();
+    if method == "POST" {
+        let want = check_body_len(&headers)?;
+        let ct = headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+        if !ct.starts_with("application/x-www-form-urlencoded") {
+            return Err(415);
+        }
+        while body.len() < want {
+            let n = s.read(&mut chunk).await.map_err(|_| 400u16)?;
+            if n == 0 {
+                return Err(400);
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(want);
+    } else {
+        body.clear();
+    }
+    Ok(Request { method, path, headers, body })
+}
+
+pub struct Response {
+    pub status: u16,
+    pub body: String,
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        _ => "Error",
+    }
+}
+
+impl Response {
+    pub fn plain(status: u16, text: &str) -> Response {
+        Response { status, body: format!("<!doctype html><meta charset=utf-8><title>{status}</title><p>{}", html_escape(text)) }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let body = if self.status == 204 { "" } else { &self.body };
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
+            self.status,
+            reason(self.status),
+            body.len()
+        );
+        let mut v = head.into_bytes();
+        v.extend_from_slice(body.as_bytes());
+        v
+    }
+}
+
+// ---------- страница ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Flash {
+    None,
+    Ok(String),
+    Err(String),
+}
+
+pub struct View {
+    pub csrf: String,
+    pub flash: Flash,
+    /// `None` — токена нет; `Some(Ok(имя))`; `Some(Err(_))` — токен есть, проверить не удалось.
+    pub logged: Option<Result<String, ()>>,
+    pub keys: Keys,
+    pub sources: Sources,
+    pub authorize: Option<String>,
+    pub can_logout: bool,
+}
+
+fn source_label(s: Source) -> &'static str {
+    match s {
+        Source::Panel => "настройки панели",
+        Source::Page => "эта страница",
+        Source::Conf => "spotify_api.conf",
+        Source::None => "не задано",
+    }
+}
+
+const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0f1218;color:#e6e9ef;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:22px;margin:8px 0 16px}h2{font-size:17px;margin:0 0 8px}section{background:#181c25;border:1px solid #262c39;border-radius:12px;padding:14px 16px;margin:0 0 14px}p{margin:6px 0}ol,ul{margin:6px 0;padding-left:22px}.muted{color:#9aa3b5;font-size:14px}.ok{color:#4ade80}.bad{color:#f59e0b}.err{background:#3a1b1b;border:1px solid #7a2b2b;border-radius:8px;padding:10px 12px;margin:0 0 14px}.good{background:#14301f;border:1px solid #226b3c;border-radius:8px;padding:10px 12px;margin:0 0 14px}label{display:block;margin:10px 0 4px;font-size:14px;color:#c4cad8}input,textarea{width:100%;background:#0f1218;color:#e6e9ef;border:1px solid #333b4d;border-radius:8px;padding:10px;font:inherit}button,a.btn{display:inline-block;background:#1db954;color:#06210f;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;text-decoration:none;margin-top:12px}button.sec{background:#2a3142;color:#e6e9ef}a{color:#7ab8ff}code{background:#0f1218;border-radius:4px;padding:1px 5px;word-break:break-all}";
+
+pub fn render(v: &View) -> String {
+    let e = html_escape;
+    let csrf = e(&v.csrf);
+    let mut o = String::new();
+    o.push_str("<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content=dark><title>Spotify для Джарвиса</title><style>");
+    o.push_str(CSS);
+    o.push_str("</style></head><body><main><h1>Spotify для Джарвиса</h1>");
+
+    match &v.flash {
+        Flash::None => {}
+        Flash::Ok(m) => o.push_str(&format!("<div class=good>{}</div>", e(m))),
+        Flash::Err(m) => o.push_str(&format!("<div class=err>{}</div>", e(m))),
+    }
+
+    o.push_str("<section>");
+    match &v.logged {
+        None => o.push_str("<p class=bad><b>Spotify: вход не выполнен</b></p>"),
+        Some(Ok(name)) => o.push_str(&format!("<p class=ok><b>Spotify: вход выполнен ({})</b></p>", e(name))),
+        Some(Err(())) => o.push_str("<p class=bad><b>Spotify: токен сохранён, но проверить вход не удалось</b></p>"),
+    }
+    if v.keys.can_search() {
+        o.push_str("<p>Ключи приложения: <span class=ok>заданы</span></p>");
+    } else {
+        o.push_str("<p>Ключи приложения: <span class=bad>не заданы</span></p>");
+    }
+    o.push_str("<ul class=muted>");
+    for (name, val, src) in [
+        ("Client ID", &v.keys.client_id, v.sources.client_id),
+        ("Client Secret", &v.keys.client_secret, v.sources.client_secret),
+        ("Refresh token", &v.keys.refresh_token, v.sources.refresh_token),
+    ] {
+        let shown = if val.is_empty() || name == "Refresh token" { String::new() } else { format!(" {}", e(&mask(val))) };
+        o.push_str(&format!("<li>{name}:{shown} — {}</li>", source_label(src)));
+    }
+    o.push_str("</ul>");
+    if v.sources.refresh_token == Source::Panel {
+        o.push_str("<p class=bad>В настройках панели указан refresh token — он главнее входа со страницы. Чтобы использовать вход отсюда, очистите это поле в панели.</p>");
+    }
+    o.push_str("</section>");
+
+    o.push_str("<section><h2>1. Ключи приложения Spotify</h2><ol>");
+    o.push_str("<li>Откройте <a href=\"https://developer.spotify.com/dashboard\" rel=noreferrer>developer.spotify.com/dashboard</a> и нажмите <b>Create app</b>.</li>");
+    o.push_str("<li>В поле <b>Redirect URIs</b> добавьте <code>http://127.0.0.1:8888/callback</code>.</li>");
+    o.push_str("<li>Откройте <b>Settings</b> приложения и скопируйте <b>Client ID</b> и <b>Client Secret</b>.</li></ol>");
+    o.push_str(&format!(
+        "<form method=post action=\"/creds\"><input type=hidden name=csrf value=\"{csrf}\"><label for=cid>Client ID</label><input id=cid name=client_id autocomplete=off autocapitalize=off spellcheck=false maxlength=200><label for=sec>Client Secret</label><input id=sec name=client_secret type=password autocomplete=off maxlength=200><p class=muted>Пустое поле оставляет сохранённое значение.</p><button type=submit>Сохранить</button></form></section>"
+    ));
+
+    o.push_str("<section><h2>2. Вход</h2>");
+    match &v.authorize {
+        Some(url) => o.push_str(&format!(
+            "<p>Нажмите, войдите в Spotify и нажмите «Принять».</p><a class=btn href=\"{}\" rel=noreferrer>Войти через Spotify</a>",
+            e(url)
+        )),
+        None => o.push_str("<p class=muted>Сначала сохраните ключи приложения (шаг 1).</p>"),
+    }
+    o.push_str("</section>");
+
+    o.push_str(&format!(
+        "<section><h2>3. Вставьте адрес</h2><p>После „Принять“ браузер откроет страницу, которая не загрузится — это нормально. Скопируйте адрес из строки браузера целиком и вставьте сюда.</p><form method=post action=\"/code\"><input type=hidden name=csrf value=\"{csrf}\"><label for=u>Адрес страницы</label><textarea id=u name=url rows=4 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea><button type=submit>Готово</button></form></section>"
+    ));
+
+    if v.can_logout {
+        o.push_str(&format!(
+            "<section><h2>Выйти</h2><p class=muted>Удалит ключи и токен, сохранённые этой страницей.</p><form method=post action=\"/logout\"><input type=hidden name=csrf value=\"{csrf}\"><button class=sec type=submit>Выйти</button></form></section>"
+        ));
+    }
+    o.push_str("<p class=muted>Страница доступна только из домашней сети.</p></main></body></html>");
+    o
+}
+
+// ---------- состояние и обработчики ----------
+
+pub type OnChange = Box<dyn Fn(&Map<String, Value>) + Send + Sync>;
+
+pub struct Login {
+    settings: Mutex<Map<String, Value>>,
+    data_dir: PathBuf,
+    base: Base,
+    csrf: String,
+    states: Mutex<States>,
+    name: Mutex<Option<(String, Instant)>>,
+    on_change: OnChange,
+}
+
+impl Login {
+    /// `on_change` вызывается после сохранения или удаления данных: пересобрать ключи и сбросить кэши токенов.
+    pub fn new(data_dir: PathBuf, settings: Map<String, Value>, base: Base, on_change: OnChange) -> Login {
+        Login {
+            settings: Mutex::new(settings),
+            data_dir,
+            base,
+            csrf: random_hex(16),
+            states: Mutex::new(States::default()),
+            name: Mutex::new(None),
+            on_change,
+        }
+    }
+
+    pub fn set_settings(&self, settings: Map<String, Value>) {
+        *self.settings.lock().unwrap() = settings;
+        *self.name.lock().unwrap() = None;
+    }
+
+    pub fn csrf(&self) -> &str {
+        &self.csrf
+    }
+
+    fn keys_now(&self) -> (Keys, Sources) {
+        let s = self.settings.lock().unwrap().clone();
+        Keys::resolve_full(&s, std::path::Path::new(&keys::soloist_dir(&s)), &self.data_dir)
+    }
+
+    fn store(&self) -> PathBuf {
+        self.data_dir.join(keys::TOKEN_FILE)
+    }
+
+    fn changed(&self) {
+        *self.name.lock().unwrap() = None;
+        let s = self.settings.lock().unwrap().clone();
+        (self.on_change)(&s);
+    }
+
+    async fn who(&self, keys: &Keys) -> Result<String, ()> {
+        if let Some((n, t)) = self.name.lock().unwrap().as_ref() {
+            if t.elapsed() < NAME_TTL {
+                return Ok(n.clone());
+            }
+        }
+        let r = tokio::time::timeout(ME_TIMEOUT, web::me_name(keys, &self.base, &self.store())).await;
+        match r {
+            Ok(Ok(n)) => {
+                *self.name.lock().unwrap() = Some((n.clone(), Instant::now()));
+                Ok(n)
+            }
+            _ => Err(()),
+        }
+    }
+
+    async fn page(&self, flash: Flash, now: Instant) -> Response {
+        let (keys, sources) = self.keys_now();
+        let logged = if keys.has_user() { Some(self.who(&keys).await) } else { None };
+        let authorize = (!keys.client_id.is_empty()).then(|| {
+            let state = self.states.lock().unwrap().issue(now, || random_hex(16));
+            authorize_url(&keys.client_id, &state)
+        });
+        let (pid, psec) = keys::load_creds(&self.data_dir);
+        let can_logout = !pid.is_empty() || !psec.is_empty() || !keys::page_token(&self.store()).is_empty();
+        let v = View { csrf: self.csrf.clone(), flash, logged, keys, sources, authorize, can_logout };
+        Response { status: 200, body: render(&v) }
+    }
+
+    pub async fn handle(&self, req: &Request, now: Instant) -> Response {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/") => self.page(Flash::None, now).await,
+            ("GET", "/favicon.ico") => Response { status: 204, body: String::new() },
+            ("POST", "/creds" | "/code" | "/logout") => {
+                let form = parse_form(&String::from_utf8_lossy(&req.body));
+                if !csrf_ok(&self.csrf, form_get(&form, "csrf")) {
+                    return Response::plain(403, "Форма устарела. Обновите страницу и попробуйте ещё раз.");
+                }
+                let flash = match req.path.as_str() {
+                    "/creds" => self.save_creds(&form),
+                    "/code" => self.exchange(&form, now).await,
+                    _ => self.logout(),
+                };
+                self.page(flash, now).await
+            }
+            (_, "/" | "/favicon.ico" | "/creds" | "/code" | "/logout") => Response::plain(405, "Метод не поддерживается."),
+            _ => Response::plain(404, "Страница не найдена."),
+        }
+    }
+
+    fn save_creds(&self, form: &[(String, String)]) -> Flash {
+        let (id, secret) = (form_get(form, "client_id").trim(), form_get(form, "client_secret").trim());
+        let valid = |s: &str| s.len() <= MAX_FIELD && s.chars().all(|c| c.is_ascii_graphic());
+        if id.is_empty() && secret.is_empty() {
+            return Flash::Err("Введите Client ID и Client Secret.".into());
+        }
+        if !valid(id) || !valid(secret) {
+            return Flash::Err("Значения не похожи на ключи Spotify: уберите пробелы и лишние символы.".into());
+        }
+        let (old_id, old_secret) = keys::load_creds(&self.data_dir);
+        let new_id = if id.is_empty() { old_id } else { id.to_string() };
+        let new_secret = if secret.is_empty() { old_secret } else { secret.to_string() };
+        if keys::save_creds(&self.data_dir, &new_id, &new_secret).is_err() {
+            eprintln!("spotify-плагин: не удалось сохранить ключи со страницы входа");
+            return Flash::Err("Не удалось сохранить ключи на колонке.".into());
+        }
+        self.changed();
+        let (_, src) = self.keys_now();
+        if src.client_id == Source::Panel || src.client_secret == Source::Panel {
+            Flash::Ok("Сохранено. Но часть ключей задана в настройках панели — они главнее.".into())
+        } else {
+            Flash::Ok("Ключи сохранены. Теперь шаг 2.".into())
+        }
+    }
+
+    async fn exchange(&self, form: &[(String, String)], now: Instant) -> Flash {
+        let (keys, src) = self.keys_now();
+        if !keys.can_search() {
+            return Flash::Err("Сначала сохраните ключи приложения (шаг 1).".into());
+        }
+        let pasted = match parse_pasted(form_get(form, "url")) {
+            Ok(p) => p,
+            Err(PasteError::Empty) => return Flash::Err("Вставьте адрес страницы, которая не загрузилась.".into()),
+            Err(PasteError::Denied) => return Flash::Err("Вход отменён в Spotify. Начните заново с шага 2.".into()),
+            Err(PasteError::NoCode) => {
+                return Flash::Err("В адресе не нашёл код. Скопируйте всю строку целиком, она начинается с http://127.0.0.1:8888/callback".into());
+            }
+        };
+        let stale = || Flash::Err("Вход устарел или начат не здесь. Нажмите «Войти через Spotify» ещё раз (шаг 2).".into());
+        {
+            let mut st = self.states.lock().unwrap();
+            let ok = match &pasted.state {
+                Some(s) => st.is_valid(s, now),
+                None => st.any_valid(now),
+            };
+            if !ok {
+                return stale();
+            }
+        }
+        let ex = match web::exchange_code(&self.base, &keys, &pasted.code, REDIRECT_URI).await {
+            Ok(ex) => ex,
+            Err(e) if e == "invalid_grant" => {
+                return Flash::Err("Spotify не принял код: он уже использован или устарел. Начните заново с шага 2.".into());
+            }
+            Err(e) => {
+                eprintln!("spotify-плагин: вход через страницу не удался: {e}");
+                return Flash::Err(format!("Spotify не принял запрос ({e}). Проверьте Client ID и Client Secret и попробуйте ещё раз."));
+            }
+        };
+        match &pasted.state {
+            Some(s) => self.states.lock().unwrap().remove(s),
+            None => self.states.lock().unwrap().clear(),
+        }
+        if keys::save_page_token(&self.store(), &ex.refresh, src.refresh_token == Source::Panel).is_err() {
+            eprintln!("spotify-плагин: не удалось сохранить токен со страницы входа");
+            return Flash::Err("Не удалось сохранить токен на колонке.".into());
+        }
+        self.changed();
+        eprintln!("spotify-плагин: вход выполнен через страницу");
+        let tail = if src.refresh_token == Source::Panel {
+            " В настройках панели указан refresh token — он главнее; очистите это поле, чтобы использовать вход отсюда."
+        } else {
+            ""
+        };
+        match web::me_with_access(&self.base, &ex.access).await {
+            Ok(name) => {
+                *self.name.lock().unwrap() = Some((name.clone(), Instant::now()));
+                Flash::Ok(format!("Готово! Вход выполнен как {name}.{tail}"))
+            }
+            Err(_) => Flash::Ok(format!("Готово! Вход выполнен.{tail}")),
+        }
+    }
+
+    fn logout(&self) -> Flash {
+        keys::clear_page(&self.data_dir);
+        self.states.lock().unwrap().clear();
+        self.changed();
+        Flash::Ok("Готово: ключи и токен, сохранённые этой страницей, удалены.".into())
+    }
+}
+
+// ---------- сервер ----------
+
+async fn send(s: &mut TcpStream, r: &Response) {
+    let _ = tokio::time::timeout(IO_TIMEOUT, async {
+        let _ = s.write_all(&r.to_bytes()).await;
+        let _ = s.shutdown().await;
+    })
+    .await;
+}
+
+async fn connection(login: Arc<Login>, mut s: TcpStream, peer: SocketAddr) {
+    if !is_lan(peer.ip()) {
+        send(&mut s, &Response::plain(403, "Доступ только из домашней сети.")).await;
+        return;
+    }
+    let req = match tokio::time::timeout(IO_TIMEOUT, read_request(&mut s)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(status)) => {
+            send(&mut s, &Response::plain(status, "Запрос не принят.")).await;
+            return;
+        }
+        Err(_) => return,
+    };
+    let resp = tokio::time::timeout(HANDLE_TIMEOUT, login.handle(&req, Instant::now()))
+        .await
+        .unwrap_or_else(|_| Response::plain(400, "Слишком долго."));
+    send(&mut s, &resp).await;
+}
+
+/// Занимает порт (синхронно, чтобы ошибку увидеть сразу). Нужен контекст tokio.
+pub fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let l = std::net::TcpListener::bind(addr)?;
+    l.set_nonblocking(true)?;
+    TcpListener::from_std(l)
+}
+
+/// Запускает сервер на занятом порту; возвращает адрес и задачу.
+pub fn serve(login: Arc<Login>, listener: TcpListener) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let local = listener.local_addr()?;
+    let slots = Arc::new(Semaphore::new(MAX_CONNS));
+    let h = tokio::spawn(async move {
+        loop {
+            let Ok((s, peer)) = listener.accept().await else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let l = login.clone();
+            tokio::spawn(async move {
+                connection(l, s, peer).await;
+                drop(permit);
+            });
+        }
+    });
+    Ok((local, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn parses_code_and_state_from_pasted_url() {
+        let p = parse_pasted("  http://127.0.0.1:8888/callback?code=AQD-x_y.z%2B1&state=abc123  ").unwrap();
+        assert_eq!(p, Pasted { code: "AQD-x_y.z+1".into(), state: Some("abc123".into()) });
+        let p = parse_pasted("http://127.0.0.1:8888/callback?state=s1&code=CODE12345#frag").unwrap();
+        assert_eq!((p.code.as_str(), p.state.as_deref()), ("CODE12345", Some("s1")));
+        // Без схемы, только query.
+        let p = parse_pasted("?code=CODE12345&state=s2").unwrap();
+        assert_eq!(p.state.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn parses_bare_code_and_rejects_junk() {
+        assert_eq!(parse_pasted("AQBx-12_34abcdef").unwrap(), Pasted { code: "AQBx-12_34abcdef".into(), state: None });
+        assert_eq!(parse_pasted("   "), Err(PasteError::Empty));
+        assert_eq!(parse_pasted("http://127.0.0.1:8888/callback?error=access_denied&state=x"), Err(PasteError::Denied));
+        assert_eq!(parse_pasted("http://127.0.0.1:8888/callback"), Err(PasteError::NoCode));
+        assert_eq!(parse_pasted("http://127.0.0.1:8888/callback?state=x"), Err(PasteError::NoCode));
+        assert_eq!(parse_pasted("не код"), Err(PasteError::NoCode));
+        assert_eq!(parse_pasted("short"), Err(PasteError::NoCode));
+    }
+
+    #[test]
+    fn state_validation_and_expiry() {
+        let t0 = Instant::now();
+        let mut st = States::default();
+        let s = st.issue(t0, || "S1".into());
+        assert_eq!(s, "S1");
+        assert!(st.is_valid("S1", t0));
+        assert!(!st.is_valid("other", t0));
+        assert!(st.any_valid(t0));
+        // Свежее состояние используется повторно.
+        assert_eq!(st.issue(t0 + Duration::from_secs(60), || "S2".into()), "S1");
+        // Ещё действует на 14-й минуте, на 16-й — нет.
+        assert!(st.is_valid("S1", t0 + Duration::from_secs(14 * 60)));
+        assert!(!st.is_valid("S1", t0 + Duration::from_secs(16 * 60)));
+        assert!(!st.any_valid(t0 + Duration::from_secs(16 * 60)));
+        // После 10 минут выдаётся новое.
+        let mut st = States::default();
+        st.issue(t0, || "A".into());
+        assert_eq!(st.issue(t0 + Duration::from_secs(11 * 60), || "B".into()), "B");
+        assert!(st.is_valid("A", t0 + Duration::from_secs(11 * 60)));
+        st.remove("A");
+        assert!(!st.is_valid("A", t0 + Duration::from_secs(11 * 60)));
+        st.clear();
+        assert!(!st.any_valid(t0));
+    }
+
+    #[test]
+    fn lan_only_ip_check() {
+        for ok in ["192.168.1.20", "10.0.0.5", "172.16.3.4", "127.0.0.1", "169.254.1.1", "::1", "fe80::1", "fd12:3456::1", "::ffff:192.168.0.9", "::ffff:127.0.0.1"] {
+            assert!(is_lan(ip(ok)), "{ok}");
+        }
+        for bad in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "0.0.0.0", "2001:4860:4860::8888", "::ffff:8.8.8.8", "::", "fec0::1"] {
+            assert!(!is_lan(ip(bad)), "{bad}");
+        }
+    }
+
+    #[test]
+    fn escapes_html() {
+        assert_eq!(html_escape("<a href=\"x\">&'</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
+        assert_eq!(html_escape("Привет"), "Привет");
+    }
+
+    #[test]
+    fn csrf_compare() {
+        assert!(csrf_ok("abc123", "abc123"));
+        assert!(!csrf_ok("abc123", "abc124"));
+        assert!(!csrf_ok("abc123", "abc12"));
+        assert!(!csrf_ok("", ""));
+        assert_eq!(random_hex(16).len(), 32);
+        assert_ne!(random_hex(16), random_hex(16));
+    }
+
+    #[test]
+    fn body_limit() {
+        let h = |v: &str| vec![("content-length".to_string(), v.to_string())];
+        assert_eq!(check_body_len(&h("16384")), Ok(16384));
+        assert_eq!(check_body_len(&h("16385")), Err(413));
+        assert_eq!(check_body_len(&h("99999999999")), Err(413));
+        assert_eq!(check_body_len(&h("abc")), Err(400));
+        assert_eq!(check_body_len(&[]), Err(411));
+        assert_eq!(check_body_len(&[("transfer-encoding".into(), "chunked".into())]), Err(501));
+    }
+
+    #[test]
+    fn parses_request_head() {
+        let (m, p, h) = parse_head("POST /code?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 5").unwrap();
+        assert_eq!((m.as_str(), p.as_str()), ("POST", "/code"));
+        assert_eq!(h[1], ("content-length".to_string(), "5".to_string()));
+        assert_eq!(parse_head("garbage").unwrap_err(), 400);
+        assert_eq!(parse_head("GET / HTTP/2").unwrap_err(), 400);
+    }
+
+    #[test]
+    fn form_decoding() {
+        let f = parse_form("a=1+2&b=%D0%B0%25&c&d=%zz");
+        assert_eq!(form_get(&f, "a"), "1 2");
+        assert_eq!(form_get(&f, "b"), "а%");
+        assert_eq!(form_get(&f, "c"), "");
+        assert_eq!(form_get(&f, "d"), "%zz");
+    }
+
+    #[test]
+    fn authorize_link_has_required_params() {
+        let u = authorize_url("cid 1", "st&1");
+        assert!(u.starts_with("https://accounts.spotify.com/authorize?client_id=cid%201&response_type=code&"));
+        assert!(u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"));
+        assert!(u.contains("scope=user-library-read%20user-library-modify%20user-read-private"));
+        assert!(u.contains("show_dialog=true"));
+        assert!(u.ends_with("state=st%261"));
+    }
+
+    fn view(name: Option<Result<String, ()>>) -> View {
+        View {
+            csrf: "csrf-token".into(),
+            flash: Flash::Ok("<b>x</b>".into()),
+            logged: name,
+            keys: Keys {
+                client_id: "abcd1234clientid".into(),
+                client_secret: "wxyz9876SECRETSECRET".into(),
+                refresh_token: "rtrtRTTOKENVALUE".into(),
+                liked_uri: String::new(),
+            },
+            sources: Sources { client_id: Source::Page, client_secret: Source::Conf, refresh_token: Source::Panel },
+            authorize: Some(authorize_url("abcd1234clientid", "st\"<1")),
+            can_logout: true,
+        }
+    }
+
+    #[test]
+    fn page_escapes_and_hides_secrets() {
+        let html = render(&view(Some(Ok("<script>alert(1)</script>".into()))));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<b>x</b>"));
+        assert!(!html.contains("SECRETSECRET") && !html.contains("RTTOKENVALUE"));
+        assert!(!html.contains("clientid\""), "client id must be masked");
+        assert!(html.contains("abcd…") && html.contains("wxyz…"));
+        assert!(html.contains("Spotify: вход выполнен (&lt;script"));
+        assert!(html.contains("главнее"), "panel override is announced");
+        assert!(html.contains("Войти через Spotify") && html.contains("Готово") && html.contains("Сохранить"));
+        assert!(html.contains("name=csrf value=\"csrf-token\""));
+        assert!(html.contains("&amp;state=st%22%3C1"));
+        assert!(!html.contains("state=st\"<1"));
+        assert!(render(&view(None)).contains("Spotify: вход не выполнен"));
+    }
+
+    #[test]
+    fn mask_shows_four_chars() {
+        assert_eq!(mask("abcdefgh"), "abcd…");
+        assert_eq!(mask("abc"), "…");
+        assert_eq!(mask("абвгде"), "абвг…");
+    }
+
+    #[test]
+    fn lan_ip_picks_wlan_first() {
+        let v = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let ifs = vec![
+            ("lo".to_string(), v("127.0.0.1")),
+            ("eth0".to_string(), v("10.0.0.2")),
+            ("wlan0".to_string(), v("192.168.1.50")),
+            ("p2p0".to_string(), v("169.254.3.3")),
+        ];
+        assert_eq!(pick_lan_ip(&ifs), Some(v("192.168.1.50")));
+        assert_eq!(pick_lan_ip(&ifs[..2]), Some(v("10.0.0.2")));
+        assert_eq!(pick_lan_ip(&ifs[..1]), None);
+        assert_eq!(pick_lan_ip(&[]), None);
+    }
+
+    #[test]
+    fn startup_line_text() {
+        let l = startup_line(Some("192.168.1.50".parse().unwrap()), 8899);
+        assert_eq!(l, "spotify-плагин: страница входа — http://192.168.1.50:8899");
+        let n = startup_line(None, 8899);
+        assert_eq!(n, "spotify-плагин: страница входа — http://<ip колонки>:8899");
+        for line in [l, n] {
+            for bad in ["активация", "окончен", "прерван", "не открылся"] {
+                assert!(!line.contains(bad));
+            }
+        }
+    }
+
+    #[test]
+    fn response_has_no_store_and_security_headers() {
+        let r = Response::plain(403, "x").to_bytes();
+        let t = String::from_utf8(r).unwrap();
+        assert!(t.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(t.contains("Cache-Control: no-store\r\n"));
+        assert!(t.contains("Content-Security-Policy: default-src 'none'"));
+    }
+}

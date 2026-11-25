@@ -1,17 +1,18 @@
 //! Инструменты `spotify_play` / `spotify_control`, быстрые фразы и настройки плагина.
 
-use crate::keys::Keys;
+use crate::keys::{self, Keys};
+use crate::login::{self, Login, OnChange};
 use crate::pick::Kind;
 use crate::soloist::{Op, Probe, Reach, Soloist, SpotState};
 use crate::talk::{Talk, run_start};
 use crate::web;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const DEFAULT_SOLOIST_DIR: &str = "/data/opt/soloist";
 const TOOL_BUDGET: Duration = Duration::from_secs(13);
 /// Ядро убивает плагин, не уложившийся в 2 с, и не перезапускает его: держим запас.
 const COMMAND_BUDGET: Duration = Duration::from_millis(1500);
@@ -27,7 +28,8 @@ const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: �
 const LOGGED_OUT_TAIL: &str = " — один раз, дальше колонка войдёт сама.";
 const STATUS_NO_KEYS: &str = " Ключей Spotify нет — поиск и лайки недоступны.";
 const STATUS_NO_WATCH: &str = " Пауза на время разговора выключена.";
-const TOKEN_FILE: &str = "token.json";
+/// Рабочий каталог плагина: здесь лежат `token.json` и `creds.json`.
+const DATA_DIR: &str = ".";
 
 const PLAY_DESC: &str = "Spotify — основной источник музыки. Любую музыку, песню, исполнителя, альбом, плейлист, подкаст сначала включай этим инструментом. play_music (YouTube) — только если этот ответил «В Spotify не нашёл» или просят видео, ролик, обзор, «на ютубе». «Моё любимое» — kind=liked; liked_shuffle — только если прямо сказали «вперемешку», «в случайном порядке», «рандом» или «перемешай»; wave — «рекомендации», «моя волна».";
 const CONTROL_DESC: &str = "Управление тем, что играет в Spotify: пауза, продолжить, дальше, назад (всегда предыдущий трек), лайк, убрать из любимых, перемешать, по порядку, что играет. Если играет Spotify — используй это, а не music_control.";
@@ -104,14 +106,12 @@ struct Ctx {
 }
 
 impl Ctx {
-    fn build(settings: &Map<String, Value>) -> Ctx {
-        let dir = settings
-            .get("soloist_dir")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_SOLOIST_DIR);
-        Ctx { keys: Keys::resolve(settings, Path::new(dir)), soloist: Arc::new(Soloist::new(dir)), store: PathBuf::from(TOKEN_FILE) }
+    /// `soloist` — уже созданный Soloist (если папка не менялась), чтобы не терять его состояние.
+    fn build(settings: &Map<String, Value>, soloist: Option<Arc<Soloist>>) -> Ctx {
+        let dir = keys::soloist_dir(settings);
+        let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
+        let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
+        Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE) }
     }
 
     /// Ответ, если Soloist не может играть: вышел из Spotify или не отвечает.
@@ -369,23 +369,31 @@ fn flag(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
 }
 
 pub struct SpotifyPlugin {
-    state: Mutex<Shared>,
+    state: Arc<Mutex<Shared>>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    login: Arc<Login>,
+    server: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cwd: PathBuf,
 }
 
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
         let cwd = std::env::current_dir().unwrap_or_default();
-        let p = SpotifyPlugin {
-            state: Mutex::new(Shared {
-                ctx: Arc::new(Ctx::build(settings)),
-                talk: Arc::new(Talk::default()),
-                watching: Arc::new(AtomicBool::new(false)),
-            }),
-            watcher: Mutex::new(None),
-            cwd,
-        };
+        let state = Arc::new(Mutex::new(Shared {
+            ctx: Arc::new(Ctx::build(settings, None)),
+            talk: Arc::new(Talk::default()),
+            watching: Arc::new(AtomicBool::new(false)),
+        }));
+        // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
+        let st = state.clone();
+        let on_change: OnChange = Box::new(move |settings| {
+            let mut g = st.lock().unwrap();
+            let ctx = Ctx::build(settings, Some(g.ctx.soloist.clone()));
+            g.ctx = Arc::new(ctx);
+            web::reset_tokens();
+        });
+        let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
+        let p = SpotifyPlugin { state, watcher: Mutex::new(None), login, server: Mutex::new(None), cwd };
         p.apply(settings, true);
         p
     }
@@ -396,7 +404,8 @@ impl SpotifyPlugin {
 
     /// Подставляет новые настройки и включает/выключает наблюдатель за разговором.
     fn apply(&self, settings: &Map<String, Value>, announce: bool) {
-        let ctx = Arc::new(Ctx::build(settings));
+        self.login.set_settings(settings.clone());
+        let ctx = Arc::new(Ctx::build(settings, None));
         let (talk, watching) = {
             let mut st = self.state.lock().unwrap();
             if st.ctx.keys != ctx.keys {
@@ -418,6 +427,7 @@ impl SpotifyPlugin {
                 watching.store(true, Ordering::Relaxed);
             }
         }
+        self.apply_login_page(flag(settings, "login_page", true));
         if announce {
             let keys_ok = ctx.keys.can_search();
             let log_missing = want_watch && log.is_none();
@@ -436,6 +446,30 @@ impl SpotifyPlugin {
                     eprintln!("spotify-плагин: готов");
                 }
             });
+        }
+    }
+}
+
+impl SpotifyPlugin {
+    /// Включает или выключает страницу входа. Занятый порт не мешает плагину работать.
+    fn apply_login_page(&self, want: bool) {
+        let mut server = self.server.lock().unwrap();
+        if !want {
+            if let Some(h) = server.take() {
+                h.abort();
+            }
+            return;
+        }
+        if server.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
+        match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
+            Ok((_, h)) => {
+                *server = Some(h);
+                eprintln!("{}", login::startup_line(login::pick_lan_ip(&login::interfaces()), login::PORT));
+            }
+            Err(e) => eprintln!("spotify-плагин: страница входа не запустилась: {e}"),
         }
     }
 }
@@ -470,6 +504,9 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn stop(&self) {
+        if let Some(h) = self.server.lock().unwrap().take() {
+            h.abort();
+        }
         if let Some(h) = self.watcher.lock().unwrap().take() {
             h.abort();
         }
