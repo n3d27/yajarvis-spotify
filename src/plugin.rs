@@ -557,7 +557,6 @@ fn flag(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
     settings.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
-/// FIFO ретранслятора и команда вывода; переменные окружения — для тестов.
 /// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
 fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
     let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
