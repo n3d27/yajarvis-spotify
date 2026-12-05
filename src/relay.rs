@@ -1,38 +1,53 @@
-//! Звук Soloist через плагин, как у YouTube: Soloist пишет PCM в FIFO, плагин умножает сэмплы
-//! на громкость от ядра и отдаёт их системному `aplay` в общий микшер.
+//! Звук Soloist через плагин, как у YouTube: Soloist играет в ALSA loopback, плагин забирает
+//! звук 32-битным `arecord`, умножает сэмплы на громкость от ядра и отдаёт их системному
+//! `aplay` в общий микшер.
 //!
 //! Зачем: Soloist 64-битный со своей `libasound`, а `aplay` Джарвиса 32-битный. Их структуры
 //! общей памяти `dmix` разные, поэтому напрямую они в один микшер не помещаются: кто первым
 //! открыл звук, тот и владеет динамиком. Через ретранслятор в микшер ходит только 32-битный `aplay`.
+//! Loopback, а не FIFO: у loopback свой таймер, Soloist пишет в реальном темпе и никогда не ждёт
+//! плагин. С FIFO главный поток Soloist минутами стоял в `write` и не отвечал на команды.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// FIFO, в который пишет Soloist (см. README: настройка Soloist).
-pub const FIFO: &str = "/tmp/jarvis-spotify.pcm";
 /// Громкость в тишине, как у YouTube.
 pub const NORMAL: f32 = 0.95;
 /// 20 мс S16_LE 48 кГц стерео.
 const CHUNK: usize = 3840;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Конфиг ALSA, которым Soloist направлен в loopback (см. README: настройка Soloist).
+pub const SOLOIST_CONF: &str = "jarvis-alsa.conf";
 
-/// Формат, который задаёт конфиг ALSA Soloist.
-pub fn aplay_command() -> Vec<String> {
-    let aplay = if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" };
-    [aplay, "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
+const FORMAT: [&str; 8] = ["-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"];
+
+fn tool(name: &str) -> String {
+    let full = format!("/usr/bin/{name}");
+    if Path::new(&full).exists() { full } else { name.to_string() }
 }
 
-/// Включён ли ретранслятор на этой колонке: Soloist настроен писать в FIFO.
-pub fn available(fifo: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::metadata(fifo).is_ok_and(|m| m.file_type().is_fifo())
+/// Вывод в общий микшер, как у YouTube.
+pub fn aplay_command() -> Vec<String> {
+    let mut v = vec![tool("aplay"), "-q".into(), "-D".into(), "default".into()];
+    v.extend(FORMAT.iter().map(|s| s.to_string()));
+    v
+}
+
+/// Вход: вторая сторона loopback, в первую играет Soloist.
+pub fn capture_command() -> Vec<String> {
+    let mut v = vec![tool("arecord"), "-q".into(), "-D".into(), "hw:Loopback,1,0".into()];
+    v.extend(FORMAT.iter().map(|s| s.to_string()));
+    v
+}
+
+/// Включён ли ретранслятор на этой колонке: есть loopback, и Soloist настроен играть в него.
+pub fn available(soloist_dir: &Path) -> bool {
+    Path::new("/proc/asound/Loopback").exists()
+        && std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
 }
 
 /// Целевая громкость, которую задаёт ядро через `volume`.
@@ -71,43 +86,55 @@ pub fn scale(buf: &mut [u8], gain: f32) {
 /// Тишина дольше этого — Soloist на паузе: отпускаем aplay, как YouTube на паузе.
 pub const IDLE: Duration = Duration::from_millis(1500);
 
-/// Бесконечный цикл: ждёт звук от Soloist и гонит его в `aplay`; после тишины отпускает `aplay`.
-pub fn spawn(fifo: PathBuf, volume: Volume, aplay: Vec<String>) -> tokio::task::JoinHandle<()> {
+/// Есть ли в куске звук (loopback без Soloist отдаёт нули).
+pub fn audible(buf: &[u8]) -> bool {
+    buf.iter().any(|&b| b != 0)
+}
+
+/// Бесконечный цикл: держит `arecord` на loopback, при звуке открывает `aplay`, после тишины
+/// отпускает его. Упавший `arecord` перезапускается.
+pub fn spawn(capture: Vec<String>, volume: Volume, aplay: Vec<String>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = run(&fifo, &volume, &aplay).await {
+            if let Err(e) = run(&capture, &volume, &aplay).await {
                 eprintln!("spotify-плагин: звук Spotify: {e}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
 }
 
-/// FIFO открыт и на запись тоже: писатель есть всегда, конца файла не бывает, а Soloist может
-/// закрывать и открывать звук сколько угодно. Неблокирующий режим — чтобы остановка плагина
-/// не упиралась в поток, ждущий писателя.
-async fn run(fifo: &Path, volume: &Volume, aplay: &[String]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(fifo)?;
-    let mut input = tokio::net::unix::pipe::Receiver::from_file(file)?;
+async fn run(capture: &[String], volume: &Volume, aplay: &[String]) -> std::io::Result<()> {
+    let mut rec = tokio::process::Command::new(&capture[0])
+        .args(&capture[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = rec.stdout.take().ok_or_else(|| std::io::Error::other("нет выхода arecord"))?;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        // Ждём музыку сколько угодно; aplay без музыки в микшере не висит.
         let n = input.read(&mut buf).await?;
-        if n > 0 {
-            session(&mut input, &mut buf, n, volume, aplay).await?;
+        if n == 0 {
+            return Err(std::io::Error::other("arecord завершился"));
+        }
+        // Тишину не играем: aplay без музыки в микшере не висит.
+        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, aplay).await? {
+            return Err(std::io::Error::other("arecord завершился"));
         }
     }
 }
 
-/// Одна сессия звука: от первых данных до тишины длиной `IDLE`.
+/// Одна сессия звука: от первого звука до тишины длиной `IDLE`.
+/// `Ok(false)` — вход закончился.
 async fn session(
-    input: &mut tokio::net::unix::pipe::Receiver,
+    input: &mut tokio::process::ChildStdout,
     buf: &mut [u8],
     mut filled: usize,
     volume: &Volume,
     aplay: &[String],
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut child = tokio::process::Command::new(&aplay[0])
         .args(&aplay[1..])
         .stdin(Stdio::piped())
@@ -117,10 +144,16 @@ async fn session(
         .spawn()?;
     let mut out = child.stdin.take().ok_or_else(|| std::io::Error::other("нет входа aplay"))?;
     let mut gain = volume.get();
+    let mut heard = Instant::now();
     let result = async {
         loop {
             let even = filled & !1;
             if even > 0 {
+                if audible(&buf[..even]) {
+                    heard = Instant::now();
+                } else if heard.elapsed() >= IDLE {
+                    return Ok(true);
+                }
                 gain = next_gain(gain, volume.get());
                 scale(&mut buf[..even], gain);
                 tokio::time::timeout(WRITE_TIMEOUT, out.write_all(&buf[..even]))
@@ -130,21 +163,25 @@ async fn session(
                 filled -= even;
             }
             match tokio::time::timeout(IDLE, input.read(&mut buf[filled..])).await {
+                Ok(Ok(0)) => return Ok(false),
                 Ok(Ok(n)) => filled += n,
                 Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(()),
+                Err(_) => return Ok(true),
             }
         }
     }
     .await;
+    // Конец входа: aplay доигрывает принятое и выходит сам.
     drop(out);
-    // aplay корректно отцепляется от микшера по SIGINT.
-    if let Some(pid) = child.id() {
-        // SAFETY: обычный системный вызов, память не затрагивается.
-        unsafe { libc::kill(pid as i32, libc::SIGINT) };
-    }
     if tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-        let _ = child.kill().await;
+        // Завис — SIGINT, по нему aplay корректно отцепляется от микшера.
+        if let Some(pid) = child.id() {
+            // SAFETY: обычный системный вызов, память не затрагивается.
+            unsafe { libc::kill(pid as i32, libc::SIGINT) };
+        }
+        if tokio::time::timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
     }
     result
 }
@@ -177,6 +214,12 @@ mod tests {
             g = next_gain(g, 0.95);
         }
         assert!((g - 0.95).abs() < 0.01, "{g}");
+    }
+
+    #[test]
+    fn silence_is_not_audible() {
+        assert!(!audible(&[0, 0, 0, 0]));
+        assert!(audible(&[0, 0, 1, 0]));
     }
 
     #[test]

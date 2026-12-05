@@ -465,7 +465,10 @@ async fn relay_mode_ducks_instead_of_pausing() {
     std::fs::write(&script, format!("#!/bin/sh\ncat >> '{}'\n", out.display())).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let env = [("JARVIS_SPOTIFY_FIFO", fifo.display().to_string()), ("JARVIS_SPOTIFY_APLAY", script.display().to_string())];
+    let capture = dir.join("arecord.sh");
+    std::fs::write(&capture, format!("#!/bin/sh\nexec cat '{}'\n", fifo.display())).unwrap();
+    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("JARVIS_SPOTIFY_CAPTURE", capture.display().to_string()), ("JARVIS_SPOTIFY_APLAY", script.display().to_string())];
     let mut p = harness::start_env("relay", None, json!({"pause_on_talk": true}), &env).await;
     p.playing();
     p.volume(0.18).await;

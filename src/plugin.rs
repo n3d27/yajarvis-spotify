@@ -558,13 +558,14 @@ fn flag(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
 }
 
 /// FIFO ретранслятора и команда вывода; переменные окружения — для тестов.
-fn relay_setup() -> (PathBuf, Vec<String>) {
-    let fifo = std::env::var("JARVIS_SPOTIFY_FIFO").unwrap_or_else(|_| relay::FIFO.into());
-    let aplay = match std::env::var("JARVIS_SPOTIFY_APLAY") {
-        Ok(cmd) => cmd.split_whitespace().map(String::from).collect(),
-        Err(_) => relay::aplay_command(),
-    };
-    (PathBuf::from(fifo), aplay)
+/// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
+fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
+    let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let aplay = std::env::var("JARVIS_SPOTIFY_APLAY").map(split).unwrap_or_else(|_| relay::aplay_command());
+    match std::env::var("JARVIS_SPOTIFY_CAPTURE") {
+        Ok(cmd) => Some((split(cmd), aplay)),
+        Err(_) => relay::available(std::path::Path::new(&keys::soloist_dir(settings))).then(|| (relay::capture_command(), aplay)),
+    }
 }
 
 pub struct SpotifyPlugin {
@@ -578,13 +579,13 @@ pub struct SpotifyPlugin {
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
         let cache = Arc::new(Cache::default());
-        let (fifo, aplay) = relay_setup();
-        let (relay_volume, relay_task) = if relay::available(&fifo) {
-            let v = relay::Volume::default();
-            eprintln!("spotify-плагин: звук Spotify через плагин — приглушение как у YouTube");
-            (Some(v.clone()), Some(relay::spawn(fifo, v, aplay)))
-        } else {
-            (None, None)
+        let (relay_volume, relay_task) = match relay_setup(settings) {
+            Some((capture, aplay)) => {
+                let v = relay::Volume::default();
+                eprintln!("spotify-плагин: звук Spotify через плагин — приглушение как у YouTube");
+                (Some(v.clone()), Some(relay::spawn(capture, v, aplay)))
+            }
+            None => (None, None),
         };
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),

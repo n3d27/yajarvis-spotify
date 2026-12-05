@@ -83,14 +83,14 @@
 
 ## Приглушение как у YouTube
 
-Soloist 64-битный и приносит свою библиотеку звука, а голос Джарвиса идёт через системный 32-битный `aplay`. В общий микшер они вместе не помещаются: кто первым открыл звук, тот и владеет динамиком. Поэтому звук Soloist лучше пустить через плагин: Soloist пишет его в FIFO, плагин приглушает его по команде ядра и отдаёт системному `aplay`.
+Soloist 64-битный и приносит свою библиотеку звука, а голос Джарвиса идёт через системный 32-битный `aplay`. В общий микшер они вместе не помещаются: кто первым открыл звук, тот и владеет динамиком. Поэтому звук Soloist лучше пустить через плагин: Soloist играет в звуковую петлю ALSA (модуль ядра `snd-aloop`), плагин забирает звук оттуда, приглушает по команде ядра и отдаёт системному `aplay`.
 
 1. Скопируйте `extras/soloist/jarvis-alsa.conf` из репозитория на колонку в `/data/opt/soloist/jarvis-alsa.conf`.
 2. В `/data/opt/soloist/start.sh` замените строку `export APULSE_PLAYBACK_DEVICE=plug:default` на:
 
 ```sh
 if [ -f /data/opt/soloist/jarvis-alsa.conf ]; then
-    [ -p /tmp/jarvis-spotify.pcm ] || mkfifo /tmp/jarvis-spotify.pcm
+    [ -e /proc/asound/Loopback ] || insmod /lib/modules/$(uname -r)/kernel/sound/drivers/snd-aloop.ko pcm_substreams=1 index=5 id=Loopback
     export APULSE_PLAYBACK_DEVICE=jarvis_spotify ALSA_CONFIG_PATH=/usr/share/alsa/alsa.conf:/data/opt/soloist/jarvis-alsa.conf
 else
     export APULSE_PLAYBACK_DEVICE=plug:default
