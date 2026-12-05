@@ -84,3 +84,25 @@ async fn odd_byte_is_carried_to_the_next_read() {
     assert_eq!(wait_len(&out, 4).await, pcm(&[1234, -1234]));
     h.abort();
 }
+
+/// Soloist встал на паузу дольше `IDLE`: aplay отпущен; новая музыка снова доходит.
+#[tokio::test(flavor = "current_thread")]
+async fn music_after_idle_pause_still_plays() {
+    let (fifo, out, aplay) = setup("idle");
+    let volume = Volume::default();
+    volume.set(1.0);
+    let h = relay::spawn(fifo.clone(), volume, aplay);
+    let f = fifo.clone();
+    // Soloist держит FIFO открытым всё время, как на колонке.
+    let writer = std::thread::spawn(move || {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+        f.write_all(&pcm(&[1, 2])).unwrap();
+        std::thread::sleep(relay::IDLE + Duration::from_millis(700));
+        f.write_all(&pcm(&[3, 4])).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    tokio::time::sleep(relay::IDLE + Duration::from_millis(1500)).await;
+    assert_eq!(wait_len(&out, 8).await, pcm(&[1, 2, 3, 4]));
+    writer.join().unwrap();
+    h.abort();
+}

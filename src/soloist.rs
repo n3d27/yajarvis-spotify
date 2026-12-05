@@ -166,6 +166,14 @@ fn device_name_from(text: &str) -> Option<String> {
     None
 }
 
+/// Soloist завис и не ответил вовремя; команду он обычно выполняет позже.
+pub const LATE: &str = "Soloist ответил с опозданием";
+
+/// Ошибка значит «Soloist принял команду, но не успел подтвердить».
+pub fn is_late(err: &str) -> bool {
+    err.contains(LATE)
+}
+
 pub struct Soloist {
     dir: PathBuf,
 }
@@ -249,9 +257,11 @@ impl Soloist {
         let verb = args.first().copied().unwrap_or("");
         let mut cmd = tokio::process::Command::new("sh");
         cmd.arg(self.control_sh()).args(args);
-        match self.run(cmd, CALL_TIMEOUT).await {
-            Some((true, _)) => Ok(()),
-            Some((false, _)) => Err(format!("control.sh {verb}: команда не удалась")),
+        match self.run_full(cmd, CALL_TIMEOUT).await {
+            Some((st, _, _)) if st.success() => Ok(()),
+            // request_state.sh: Soloist не ответил на ctl вовремя, но команду, как правило, принял.
+            Some((st, _, _)) if st.code() == Some(124) => Err(format!("control.sh {verb}: {LATE}")),
+            Some(_) => Err(format!("control.sh {verb}: команда не удалась")),
             None => Err(format!("control.sh {verb}: не ответил")),
         }
     }

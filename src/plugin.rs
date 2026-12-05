@@ -31,6 +31,8 @@ const FRESH_FOR: Duration = Duration::from_millis(800);
 const STALE_AFTER: Duration = Duration::from_secs(5);
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 const STARTING_FOR: Duration = Duration::from_secs(8);
+/// Сколько ждать запуска, который Soloist принял, но не подтвердил.
+const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
 const NO_KEYS: &str = "Spotify не ответил: нет ключей.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не отвечает: Soloist не запущен или не установлен.";
@@ -99,6 +101,8 @@ struct Starting {
     label: String,
     uri: String,
     at: Instant,
+    /// Сколько ждать, пока Soloist заиграет.
+    patience: Duration,
 }
 
 /// Что плагин помнит о себе сверх Soloist.
@@ -182,7 +186,7 @@ impl Shared {
         {
             let mut f = self.flags.lock().unwrap();
             f.stopped = false;
-            f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now() });
+            f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
         }
         if self.talk.defer_start(plan.ops.clone(), plan.shuffle) {
             self.flags.lock().unwrap().starting = None;
@@ -190,6 +194,14 @@ impl Shared {
         }
         match run_start(c.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
             Ok(()) => Ok(plan),
+            // Soloist принял запуск, но завис: ждём его дольше, а ядро продолжает следить за Spotify.
+            Err(e) if crate::soloist::is_late(&e) => {
+                eprintln!("spotify-плагин: {e}; жду, пока заиграет «{}»", plan.label);
+                if let Some(s) = self.flags.lock().unwrap().starting.as_mut() {
+                    s.patience = LATE_STARTING_FOR;
+                }
+                Ok(plan)
+            }
             Err(e) => {
                 self.flags.lock().unwrap().starting = None;
                 Err(fail(&e))
@@ -287,7 +299,7 @@ impl Shared {
         let mut f = self.flags.lock().unwrap();
         // Запуск закончен, когда Soloist играет его (трек или контекст), или по времени.
         let done = f.starting.as_ref().is_some_and(|s| {
-            s.at.elapsed() >= STARTING_FOR
+            s.at.elapsed() >= s.patience
                 || sp.is_some_and(|sp| sp.status == "playing" && (sp.uri == s.uri || sp.context == s.uri))
         });
         if done {
@@ -469,7 +481,7 @@ impl Shared {
                 {
                     let mut f = self.flags.lock().unwrap();
                     f.stopped = false;
-                    f.starting = Some(Starting { label, uri: String::new(), at: Instant::now() });
+                    f.starting = Some(Starting { label, uri: String::new(), at: Instant::now(), patience: STARTING_FOR });
                 }
                 let state = music::remote(None, &self.view(None));
                 let me = self.clone();

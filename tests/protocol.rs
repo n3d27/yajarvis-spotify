@@ -486,3 +486,39 @@ async fn relay_mode_ducks_instead_of_pausing() {
     p.finish().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// control.sh с кодом `code` на `play`; прочие команды проходят.
+fn play_exits(solo: &std::path::Path, code: u32) {
+    let dir = solo.display();
+    std::fs::write(
+        solo.join("scripts/control.sh"),
+        format!("echo \"$*\" >> '{dir}/log'\n[ \"$1\" = play ] && exit {code}\nexit 0\n"),
+    )
+    .unwrap();
+}
+
+/// Soloist завис и не ответил на `play` вовремя (код 124), но команду принял и включит позже.
+/// Ядро не должно услышать «не получилось» и потерять Spotify из виду.
+#[tokio::test(flavor = "current_thread")]
+async fn play_late_soloist_is_still_starting() {
+    let mut p = harness::start("lateplay", None).await;
+    play_exits(&p.solo, 124);
+    let r = p.music("play_liked", json!({"shuffle": false})).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["value"]["ID"], LIKED);
+    assert_eq!(r["state"]["playing"], true, "{r}");
+    assert_eq!(r["state"]["active"], true, "{r}");
+    let s = p.music("state", json!(null)).await;
+    assert_eq!(s["state"]["playing"], true, "{s}");
+    p.finish().await;
+}
+
+/// Настоящий сбой `play` (не таймаут Soloist) — по-прежнему ошибка.
+#[tokio::test(flavor = "current_thread")]
+async fn play_failure_is_still_an_error() {
+    let mut p = harness::start("failplay", None).await;
+    play_exits(&p.solo, 1);
+    let r = p.music("play_liked", json!({"shuffle": false})).await;
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("не удалась")), "{r}");
+    p.finish().await;
+}
