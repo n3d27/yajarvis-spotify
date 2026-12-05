@@ -525,3 +525,14 @@ async fn play_failure_is_still_an_error() {
     assert!(r["error"].as_str().is_some_and(|e| e.contains("не удалась")), "{r}");
     p.finish().await;
 }
+
+/// Модель присылает «моё любимое» запросом поиска, а не `play_liked`.
+#[tokio::test(flavor = "current_thread")]
+async fn play_query_for_liked_plays_liked_songs() {
+    let mut p = harness::start("likedq", None).await;
+    let r = p.music("play", json!({"query": "моё любимое"})).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["value"]["ID"], LIKED);
+    assert_eq!(p.log(), ["shuffle off", format!("play {LIKED}").as_str()]);
+    p.finish().await;
+}

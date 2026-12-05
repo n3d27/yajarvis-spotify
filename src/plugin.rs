@@ -352,7 +352,11 @@ impl Shared {
                 return Ok(Done::Raw(json!({"value": v})));
             }
             Req::Play { query } if query.is_empty() => Err("Что включить в Spotify?".into()),
-            Req::Play { query } => self.play(Want::Find(Kind::Any), &query).await.map(Plan::track),
+            Req::Play { query } => {
+                let want = music::want_of(&query);
+                let query = if matches!(want, Want::Find(_)) { query } else { String::new() };
+                self.play(want, &query).await.map(Plan::track)
+            }
             Req::PlayId { id } if id.starts_with("spotify:") => {
                 self.start(Plan::new(id.clone(), id, None)).await.map(Plan::track)
             }

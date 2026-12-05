@@ -187,6 +187,45 @@ const SHUFFLE_ON: &[&str] = &[
 ];
 const SHUFFLE_OFF: &[&str] = &["выключи перемешивание", "по порядку", "играй по порядку", "включи по порядку"];
 
+/// Слова, из которых бывает просьба «моё любимое»; хотя бы одно должно быть из `LIKED_KEYS`.
+const LIKED_WORDS: &[&str] = &[
+    "мое", "мои", "мою", "моя", "мой", "моих", "и", "песни", "треки", "музыку", "музыка", "песен", "треков",
+];
+const LIKED_KEYS: &[&str] = &["любим", "лайк", "понравивш"];
+const SHUFFLE_MARKERS: &[&str] = &["в случайном порядке", "вперемешку"];
+
+fn plain(text: &str) -> String {
+    let s: String = text
+        .to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { ' ' })
+        .collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Что просят свободными словами: любимое, волну или поиск. Модель часто присылает
+/// «моё любимое» запросом поиска, а не отдельной операцией.
+pub fn want_of(query: &str) -> Want {
+    let mut q = plain(query);
+    let mut shuffle = false;
+    for m in SHUFFLE_MARKERS {
+        if let Some(i) = q.find(m) {
+            q.replace_range(i..i + m.len(), " ");
+            shuffle = true;
+        }
+    }
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let key = |w: &&str| LIKED_KEYS.iter().any(|k| w.starts_with(k));
+    if words.iter().any(key) && words.iter().all(|w| key(w) || LIKED_WORDS.contains(w)) {
+        return if shuffle { Want::LikedShuffle } else { Want::Liked };
+    }
+    if !shuffle && WAVE.contains(&words.join(" ").as_str()) {
+        return Want::Wave;
+    }
+    Want::Find(Kind::Any)
+}
+
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
 pub fn phrase(text: &str) -> Option<Phrase> {
     if SHUFFLE_ON.contains(&text) {
@@ -201,26 +240,16 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     while words.first().is_some_and(|w| VERBS.contains(w)) {
         words.remove(0);
     }
-    let mut rest = words.join(" ");
-    let mut shuffle = false;
-    for marker in ["в случайном порядке", "вперемешку"] {
-        if let Some(i) = rest.find(marker) {
-            rest.replace_range(i..i + marker.len(), "");
-            shuffle = true;
-        }
-    }
-    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rest = words.join(" ");
     if rest.is_empty() {
         return None;
     }
-    let want = if LIKED.contains(&rest.as_str()) {
-        if shuffle { Want::LikedShuffle } else { Want::Liked }
-    } else if WAVE.contains(&rest.as_str()) {
-        Want::Wave
-    } else if let Some(q) = rest.strip_prefix("плейлист ") {
-        return Some(Phrase::Play { want: Want::Find(Kind::Playlist), query: q.to_string() });
-    } else {
-        Want::Find(Kind::Any)
+    let want = match want_of(&rest) {
+        Want::Find(_) => match rest.strip_prefix("плейлист ") {
+            Some(q) => return Some(Phrase::Play { want: Want::Find(Kind::Playlist), query: q.to_string() }),
+            None => Want::Find(Kind::Any),
+        },
+        w => w,
     };
     let query = if matches!(want, Want::Find(_)) { rest } else { String::new() };
     Some(Phrase::Play { want, query })
@@ -365,6 +394,33 @@ mod tests {
         assert_eq!(phrase("включи в спотифай любимое в случайном порядке"), play(Want::LikedShuffle, ""));
         assert_eq!(phrase("включи мою волну в спотифай"), play(Want::Wave, ""));
         assert_eq!(phrase("включи плейлист рок в спотифай"), play(Want::Find(Kind::Playlist), "рок"));
+    }
+
+    #[test]
+    fn want_of_understands_liked_in_free_words() {
+        assert_eq!(want_of("моё любимое"), Want::Liked);
+        assert_eq!(want_of("Мое любимое"), Want::Liked);
+        assert_eq!(want_of("мое любимое, мои любимые песни"), Want::Liked);
+        assert_eq!(want_of("мои лайки"), Want::Liked);
+        assert_eq!(want_of("любимые треки"), Want::Liked);
+        assert_eq!(want_of("любимое вперемешку"), Want::LikedShuffle);
+        assert_eq!(want_of("мои любимые в случайном порядке"), Want::LikedShuffle);
+        assert_eq!(want_of("моя волна"), Want::Wave);
+        assert_eq!(want_of("рекомендации"), Want::Wave);
+    }
+
+    #[test]
+    fn want_of_leaves_real_searches_alone() {
+        assert_eq!(want_of("кино"), Want::Find(Kind::Any));
+        assert_eq!(want_of("песню моё любимое"), Want::Find(Kind::Any));
+        assert_eq!(want_of("любимые песни кино"), Want::Find(Kind::Any));
+        assert_eq!(want_of("мои песни"), Want::Find(Kind::Any));
+        assert_eq!(want_of(""), Want::Find(Kind::Any));
+    }
+
+    #[test]
+    fn phrase_liked_in_free_words() {
+        assert_eq!(phrase("включи мое любимое мои любимые песни в spotify"), play(Want::Liked, ""));
     }
 
     #[test]
