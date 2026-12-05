@@ -1,0 +1,385 @@
+//! Контракт музыкального провайдера ядра (`provides: ["music"]`, ядро 0.10.28+):
+//! разбор `{op, args}`, ответы `Track` / `Remote` / `Snapshot` и свои быстрые фразы.
+
+use crate::pick::Kind;
+use crate::soloist::SpotState;
+use serde_json::{Value, json};
+
+pub const SOURCE_ID: &str = "spotify";
+pub const SOURCE_NAME: &str = "Spotify";
+
+/// Что именно играть.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    Find(Kind),
+    Liked,
+    LikedShuffle,
+    Wave,
+}
+
+/// Запрос ядра к музыкальному провайдеру.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Req {
+    Play { query: String },
+    PlayId { id: String },
+    PlayLiked { shuffle: bool },
+    PlayPlaylist { id: String, query: String, shuffle: bool },
+    Related,
+    Enqueue { query: String },
+    Pause,
+    Resume,
+    Stop,
+    Next,
+    Prev,
+    /// Секунды: `abs` — позиция, `delta` — сдвиг.
+    Seek { delta: Option<f64>, abs: Option<f64> },
+    Repeat(bool),
+    Like { on: bool, id: String },
+    State,
+    Snapshot,
+    Unknown(String),
+}
+
+fn s(args: &Value, k: &str) -> String {
+    args.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+fn b(args: &Value, k: &str, default: bool) -> bool {
+    args.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+pub fn parse(params: &Value) -> Req {
+    let op = params.get("op").and_then(Value::as_str).unwrap_or("");
+    let a = params.get("args").unwrap_or(&Value::Null);
+    match op {
+        "play" => Req::Play { query: s(a, "query") },
+        "play_id" => Req::PlayId { id: s(a, "id") },
+        "play_liked" => Req::PlayLiked { shuffle: b(a, "shuffle", false) },
+        "play_playlist" => Req::PlayPlaylist { id: s(a, "id"), query: s(a, "query"), shuffle: b(a, "shuffle", false) },
+        "related" => Req::Related,
+        "enqueue" => Req::Enqueue { query: s(a, "query") },
+        "pause" => Req::Pause,
+        "resume" => Req::Resume,
+        "stop" => Req::Stop,
+        "next" => Req::Next,
+        "prev" => Req::Prev,
+        "seek" => Req::Seek { delta: a.get("delta").and_then(Value::as_f64), abs: a.get("abs").and_then(Value::as_f64) },
+        "repeat" => Req::Repeat(b(a, "on", true)),
+        "like" => Req::Like { on: b(a, "liked", true), id: s(a, "id") },
+        "state" => Req::State,
+        "snapshot" => Req::Snapshot,
+        other => Req::Unknown(other.to_string()),
+    }
+}
+
+/// Позиция для `seek` в мс: `abs` главнее `delta`; не меньше нуля.
+pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: Option<f64>) -> Option<u64> {
+    let secs = match (abs, delta) {
+        (Some(a), _) => a,
+        (None, Some(d)) => pos_ms as f64 / 1000.0 + d,
+        (None, None) => return None,
+    };
+    Some((secs.max(0.0) * 1000.0) as u64)
+}
+
+/// `volume` от ядра: `Some(true)` — идёт разговор (приглушить), `Some(false)` — тишина.
+pub fn ducks(params: &Value) -> Option<bool> {
+    params.get("v").and_then(Value::as_f64).map(|v| v < 0.5)
+}
+
+/// Что плагин знает сверх Soloist.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    /// Наша пауза под разговор или отложенный запуск: для ядра музыка играет.
+    pub held: bool,
+    /// Ядро остановило источник (`stop`) и ничего нового не включали.
+    pub stopped: bool,
+    /// Запуск в работе: что включаем.
+    pub starting: Option<String>,
+}
+
+/// `spotify:track:ID` → `https://open.spotify.com/track/ID`.
+pub fn link(uri: &str) -> String {
+    let parts: Vec<&str> = uri.split(':').collect();
+    match parts.as_slice() {
+        ["spotify", kind, id] if !id.is_empty() => format!("https://open.spotify.com/{kind}/{id}"),
+        _ => String::new(),
+    }
+}
+
+pub fn track(sp: &SpotState) -> Value {
+    json!({"ID": sp.uri, "Title": sp.title, "Author": sp.artists, "Art": sp.cover, "Url": link(&sp.uri)})
+}
+
+fn label(sp: &SpotState) -> String {
+    if sp.artists.is_empty() { format!("«{}»", sp.title) } else { format!("«{}» — {}", sp.title, sp.artists) }
+}
+
+pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
+    if let Some(what) = &v.starting {
+        return json!({"playing": true, "active": true, "paused": false, "repeat": false,
+            "cur": {"Title": what}, "pos": 0.0, "status": format!("Включаю {what}")});
+    }
+    let idle = json!({"playing": false, "active": false, "paused": false, "repeat": false, "cur": null, "pos": 0.0, "status": ""});
+    if v.stopped {
+        return idle;
+    }
+    match sp {
+        Some(sp) => {
+            let playing = sp.status == "playing" || v.held;
+            let paused = !playing && sp.status == "paused";
+            let status = if playing { format!("Играет {}", label(sp)) } else { format!("На паузе {}", label(sp)) };
+            json!({"playing": playing, "active": true, "paused": paused, "repeat": sp.repeat == "track",
+                "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": status})
+        }
+        None if v.held => json!({"playing": true, "active": true, "paused": false, "repeat": false, "cur": null, "pos": 0.0, "status": "Играет"}),
+        None => idle,
+    }
+}
+
+pub fn snapshot(sp: Option<&SpotState>, v: &View, can_like: bool) -> Value {
+    let r = remote(sp, v);
+    let sp = sp.filter(|_| !v.stopped && v.starting.is_none());
+    json!({
+        "source": SOURCE_ID,
+        "source_name": SOURCE_NAME,
+        "playing": r["playing"],
+        "paused": r["paused"],
+        "loading": v.starting.is_some(),
+        "track": sp.map_or(Value::Null, track),
+        "pos": r["pos"],
+        "dur": sp.map_or(0.0, |s| s.dur_ms as f64 / 1000.0),
+        "next": [],
+        "queue": 0,
+        "can_next": sp.is_some(),
+        "can_like": can_like && sp.is_some(),
+        "liked": false,
+        "repeat": r["repeat"],
+        "cover": sp.map_or("", |s| s.cover.as_str()),
+        "link": sp.map_or(String::new(), |s| link(&s.uri)),
+        "error": "",
+    })
+}
+
+/// Своя быстрая фраза.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Phrase {
+    /// «… в спотифай»: что и как включить.
+    Play { want: Want, query: String },
+    /// «Перемешай» / «по порядку» — только пока играет Spotify.
+    Shuffle(bool),
+}
+
+const PREPS: &[&str] = &["в", "во", "на", "через", "из", "по", "с"];
+const NAMES: &[&str] = &[
+    "спотифай", "спотифая", "спотифаю", "спотифаем", "спотифае", "спотифайе", "спотифи", "спотифу", "spotify",
+];
+const VERBS: &[&str] = &[
+    "включи", "включай", "поставь", "запусти", "сыграй", "играй", "вруби", "давай", "найди", "мне", "пожалуйста",
+];
+const LIKED: &[&str] = &[
+    "мое любимое", "любимое", "мои лайки", "лайки", "любимые треки", "мои любимые треки", "мои любимые",
+    "понравившиеся", "мои понравившиеся", "понравившиеся треки",
+];
+const WAVE: &[&str] = &["моя волна", "мою волну", "волну", "рекомендации", "мои рекомендации"];
+const SHUFFLE_ON: &[&str] = &[
+    "перемешай", "перемешай треки", "перемешай музыку", "включи перемешивание", "включи вперемешку", "вперемешку",
+];
+const SHUFFLE_OFF: &[&str] = &["выключи перемешивание", "по порядку", "играй по порядку", "включи по порядку"];
+
+/// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
+pub fn phrase(text: &str) -> Option<Phrase> {
+    if SHUFFLE_ON.contains(&text) {
+        return Some(Phrase::Shuffle(true));
+    }
+    if SHUFFLE_OFF.contains(&text) {
+        return Some(Phrase::Shuffle(false));
+    }
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    let at = words.windows(2).position(|w| PREPS.contains(&w[0]) && NAMES.contains(&w[1]))?;
+    words.drain(at..at + 2);
+    while words.first().is_some_and(|w| VERBS.contains(w)) {
+        words.remove(0);
+    }
+    let mut rest = words.join(" ");
+    let mut shuffle = false;
+    for marker in ["в случайном порядке", "вперемешку"] {
+        if let Some(i) = rest.find(marker) {
+            rest.replace_range(i..i + marker.len(), "");
+            shuffle = true;
+        }
+    }
+    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    if rest.is_empty() {
+        return None;
+    }
+    let want = if LIKED.contains(&rest.as_str()) {
+        if shuffle { Want::LikedShuffle } else { Want::Liked }
+    } else if WAVE.contains(&rest.as_str()) {
+        Want::Wave
+    } else if let Some(q) = rest.strip_prefix("плейлист ") {
+        return Some(Phrase::Play { want: Want::Find(Kind::Playlist), query: q.to_string() });
+    } else {
+        Want::Find(Kind::Any)
+    };
+    let query = if matches!(want, Want::Find(_)) { rest } else { String::new() };
+    Some(Phrase::Play { want, query })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sp(status: &str) -> SpotState {
+        SpotState {
+            status: status.into(),
+            uri: "spotify:track:abc".into(),
+            title: "Группа крови".into(),
+            artists: "Кино".into(),
+            cover: "https://i.scdn.co/x".into(),
+            pos_ms: 12_500,
+            dur_ms: 240_000,
+            repeat: "off".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn parses_ops() {
+        assert_eq!(parse(&json!({"op":"play","args":{"query":" кино "}})), Req::Play { query: "кино".into() });
+        assert_eq!(parse(&json!({"op":"play_liked","args":{"shuffle":true,"queue":false}})), Req::PlayLiked { shuffle: true });
+        assert_eq!(
+            parse(&json!({"op":"play_playlist","args":{"query":"рок","shuffle":false}})),
+            Req::PlayPlaylist { id: "".into(), query: "рок".into(), shuffle: false }
+        );
+        assert_eq!(parse(&json!({"op":"pause","args":null})), Req::Pause);
+        assert_eq!(parse(&json!({"op":"seek","args":{"delta":-10}})), Req::Seek { delta: Some(-10.0), abs: None });
+        assert_eq!(parse(&json!({"op":"repeat","args":{"on":false}})), Req::Repeat(false));
+        assert_eq!(parse(&json!({"op":"like","args":{"liked":false}})), Req::Like { on: false, id: "".into() });
+        assert_eq!(parse(&json!({"op":"propose","args":{"query":"x"}})), Req::Unknown("propose".into()));
+        assert_eq!(parse(&json!({})), Req::Unknown("".into()));
+    }
+
+    #[test]
+    fn seek_target_abs_wins_and_clamps() {
+        assert_eq!(seek_target(12_000, Some(10.0), None), Some(22_000));
+        assert_eq!(seek_target(12_000, Some(-30.0), None), Some(0));
+        assert_eq!(seek_target(12_000, Some(10.0), Some(5.0)), Some(5_000));
+        assert_eq!(seek_target(12_000, None, None), None);
+    }
+
+    #[test]
+    fn volume_below_half_is_talk() {
+        assert_eq!(ducks(&json!({"v":0.18})), Some(true));
+        assert_eq!(ducks(&json!({"v":0.95})), Some(false));
+        assert_eq!(ducks(&json!({})), None);
+    }
+
+    #[test]
+    fn track_has_core_field_names() {
+        assert_eq!(
+            track(&sp("playing")),
+            json!({"ID":"spotify:track:abc","Title":"Группа крови","Author":"Кино","Art":"https://i.scdn.co/x","Url":"https://open.spotify.com/track/abc"})
+        );
+        assert_eq!(link("spotify:user:x:collection"), "");
+    }
+
+    #[test]
+    fn remote_reports_playing_and_paused() {
+        let r = remote(Some(&sp("playing")), &View::default());
+        assert_eq!(r["playing"], true);
+        assert_eq!(r["active"], true);
+        assert_eq!(r["paused"], false);
+        assert_eq!(r["pos"], 12.5);
+        assert_eq!(r["cur"]["Title"], "Группа крови");
+        assert_eq!(r["status"], "Играет «Группа крови» — Кино");
+        let r = remote(Some(&sp("paused")), &View::default());
+        assert_eq!((r["playing"].clone(), r["paused"].clone(), r["active"].clone()), (json!(false), json!(true), json!(true)));
+        assert_eq!(r["status"], "На паузе «Группа крови» — Кино");
+    }
+
+    #[test]
+    fn held_pause_still_counts_as_playing() {
+        // Иначе ядро перестанет слать `volume` и не скажет, когда разговор кончился.
+        let v = View { held: true, ..Default::default() };
+        let r = remote(Some(&sp("paused")), &v);
+        assert_eq!(r["playing"], true);
+        assert_eq!(r["paused"], false);
+        assert_eq!(remote(None, &v)["playing"], true);
+    }
+
+    #[test]
+    fn stopped_is_inactive_and_starting_is_playing() {
+        let r = remote(Some(&sp("paused")), &View { stopped: true, ..Default::default() });
+        assert_eq!((r["active"].clone(), r["playing"].clone()), (json!(false), json!(false)));
+        let r = remote(None, &View::default());
+        assert_eq!(r["active"], false);
+        let r = remote(None, &View { stopped: true, starting: Some("«Кино»".into()), ..Default::default() });
+        assert_eq!(r["playing"], true);
+        assert_eq!(r["cur"]["Title"], "«Кино»");
+    }
+
+    #[test]
+    fn repeat_track_is_reported() {
+        let mut s = sp("playing");
+        s.repeat = "track".into();
+        assert_eq!(remote(Some(&s), &View::default())["repeat"], true);
+        s.repeat = "context".into();
+        assert_eq!(remote(Some(&s), &View::default())["repeat"], false);
+    }
+
+    #[test]
+    fn snapshot_fields() {
+        let v = snapshot(Some(&sp("playing")), &View::default(), true);
+        assert_eq!(v["source"], "spotify");
+        assert_eq!(v["source_name"], "Spotify");
+        assert_eq!(v["playing"], true);
+        assert_eq!(v["dur"], 240.0);
+        assert_eq!(v["can_like"], true);
+        assert_eq!(v["link"], "https://open.spotify.com/track/abc");
+        assert_eq!(v["track"]["Author"], "Кино");
+        let v = snapshot(None, &View::default(), true);
+        assert_eq!(v["playing"], false);
+        assert_eq!(v["track"], Value::Null);
+        assert_eq!(v["can_like"], false);
+        assert_eq!(snapshot(Some(&sp("playing")), &View::default(), false)["can_like"], false);
+    }
+
+    fn play(want: Want, q: &str) -> Option<Phrase> {
+        Some(Phrase::Play { want, query: q.into() })
+    }
+
+    #[test]
+    fn phrase_catches_service_in_any_case() {
+        assert_eq!(phrase("включи кино в спотифай"), play(Want::Find(Kind::Any), "кино"));
+        assert_eq!(phrase("включи кино в спотифае"), play(Want::Find(Kind::Any), "кино"));
+        assert_eq!(phrase("поставь группу крови через спотифай"), play(Want::Find(Kind::Any), "группу крови"));
+        assert_eq!(phrase("включи в spotify земфиру"), play(Want::Find(Kind::Any), "земфиру"));
+        assert_eq!(phrase("кино на спотифае"), play(Want::Find(Kind::Any), "кино"));
+    }
+
+    #[test]
+    fn phrase_liked_wave_playlist() {
+        assert_eq!(phrase("включи мое любимое в спотифай"), play(Want::Liked, ""));
+        assert_eq!(phrase("включи мои лайки в спотифае вперемешку"), play(Want::LikedShuffle, ""));
+        assert_eq!(phrase("включи в спотифай любимое в случайном порядке"), play(Want::LikedShuffle, ""));
+        assert_eq!(phrase("включи мою волну в спотифай"), play(Want::Wave, ""));
+        assert_eq!(phrase("включи плейлист рок в спотифай"), play(Want::Find(Kind::Playlist), "рок"));
+    }
+
+    #[test]
+    fn phrase_ignores_other_text() {
+        assert_eq!(phrase("включи кино"), None);
+        assert_eq!(phrase("включи в спотифай"), None);
+        assert_eq!(phrase("какая погода в москве"), None);
+        assert_eq!(phrase("спотифай"), None);
+    }
+
+    #[test]
+    fn phrase_shuffle() {
+        assert_eq!(phrase("перемешай"), Some(Phrase::Shuffle(true)));
+        assert_eq!(phrase("включи перемешивание"), Some(Phrase::Shuffle(true)));
+        assert_eq!(phrase("по порядку"), Some(Phrase::Shuffle(false)));
+        assert_eq!(phrase("перемешай колоду"), None);
+    }
+}

@@ -1,98 +1,30 @@
-//! Пауза Spotify на время разговора Джарвиса: хвост лога ядра, классификация меток,
-//! автомат `TalkPause` и страховочный таймер.
+//! Пауза Spotify на время разговора Джарвиса: автомат `TalkPause` и страховочный таймер.
+//! Начало и конец разговора приходят от ядра RPC-методом `volume` (приглушить / вернуть).
 
 use crate::soloist::{Op, Soloist, SpotState};
 use std::future::Future;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const FAILSAFE: Duration = Duration::from_secs(180);
+/// Если ядро так и не вернуло громкость, разговор считается законченным через это время.
+pub const FAILSAFE: Duration = Duration::from_secs(600);
 /// Моменты сверки перемешивания после Play (от Play): Spotify может вернуть прежнее позже.
 /// Потолок сверки от Play.
 pub const MAX_RECHECK: Duration = Duration::from_secs(6);
 pub const RECHECKS: [Duration; 3] = [Duration::from_millis(1000), Duration::from_millis(2500), Duration::from_millis(5000)];
-const POLL_EVERY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     Start,
-    /// Разговор закончился, ничего не говорится: можно возобновлять сразу.
+    /// Разговор закончился: можно возобновлять.
     End,
-    /// Разговор закрыт маршрутом (плагин, Алиса, Smart Life, быстрая команда): ядро может ещё
-    /// коротко озвучить ответ, поэтому конец откладывается на `END_DELAY`.
-    EndAfterAnswer,
-    /// Разговор закрыт, потому что заиграл другой плеер (YouTube): свою паузу не возобновлять,
-    /// отложенный запуск Spotify выполнить.
-    EndForget,
 }
 
-/// Через сколько после строки о маршруте считать разговор законченным (озвучка короткого ответа).
-pub const END_DELAY: Duration = Duration::from_secs(2);
-/// Жёсткий потолок разговора от метки старта, что бы ни писалось в лог.
+/// Жёсткий потолок разговора от метки старта.
 pub const HARD_CAP: Duration = Duration::from_secs(600);
 
-/// Сообщение строки лога без префикса времени `ГГГГ/ММ/ДД ЧЧ:ММ:СС `.
-pub fn message(line: &str) -> &str {
-    let b = line.as_bytes();
-    let digits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18];
-    let ok = b.len() >= 20
-        && digits.iter().all(|&i| b[i].is_ascii_digit())
-        && b[4] == b'/'
-        && b[7] == b'/'
-        && b[10] == b' '
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b' ';
-    if ok { &line[20..] } else { line }
-}
-
-/// Метка разговора в строке лога ядра. Шаблоны привязаны к началу сообщения (после времени):
-/// ядро повторяет в логе слова пользователя и ответы в `«…»`, строки плагинов идут без времени.
-pub fn classify(line: &str) -> Option<Mark> {
-    let m = message(line);
-    if m.starts_with("Джарвис: активация") {
-        return Some(Mark::Start);
-    }
-    if m.starts_with("разговор: музыка включена — закрываю разговор") {
-        return Some(Mark::EndForget);
-    }
-    if (m.starts_with("разговор: тишина") && m.contains("окончен"))
-        || m.starts_with("Джарвис: разговор прерван")
-        || m.starts_with("разговор не открылся")
-        || m.starts_with("Джарвис: ложное срабатывание")
-        || m.starts_with("Джарвис: остановлен до начала разговора")
-    {
-        return Some(Mark::End);
-    }
-    // `Джарвис: «текст» — …` и `Джарвис: «текст» → …`: хвост считается после первой `»`.
-    if let Some(rest) = m.strip_prefix("Джарвис: «") {
-        let tail = rest.split_once('»')?.1;
-        if tail.starts_with(" — разговор закрыт") || tail.starts_with(" — стоп") {
-            return Some(Mark::End);
-        }
-        if tail.starts_with(" → плагин") || tail.starts_with(" → Алисе") || tail.starts_with(" → Smart Life") {
-            return Some(Mark::EndAfterAnswer);
-        }
-        return None;
-    }
-    if let Some(rest) = m.strip_prefix("Джарвис: быстрая команда «") {
-        if rest.split_once('»').is_some_and(|(_, tail)| tail.starts_with(" →")) {
-            return Some(Mark::EndAfterAnswer);
-        }
-    }
-    None
-}
-
-/// Строка относится к разговору и продлевает страховку (плагины, `spotify:` и прочее — нет).
-pub fn is_activity(line: &str) -> bool {
-    let m = message(line);
-    ["Gemini:", "Джарвис:", "разговор", "инструмент"].iter().any(|p| m.starts_with(p))
-}
 
 /// Пауза Spotify на время разговора: помним, что именно мы остановили.
 #[derive(Default)]
@@ -129,12 +61,6 @@ impl TalkPause {
         self.ours = None;
         self.follow = false;
         self.deferred = None;
-    }
-
-    /// Забыть нашу паузу, но оставить отложенный запуск (его ждёт пользователь).
-    pub fn forget_pause(&mut self) {
-        self.ours = None;
-        self.follow = false;
     }
 
     /// Разговор начался.
@@ -182,6 +108,10 @@ impl TalkPause {
         if self.ours.is_some() {
             self.follow = true;
         }
+    }
+
+    pub fn holds(&self) -> bool {
+        self.ours.is_some() || self.deferred.is_some()
     }
 
     pub fn is_ours(&self) -> bool {
@@ -277,9 +207,7 @@ pub struct Talk {
     failsafe: Duration,
     /// Потолок длины разговора от метки старта.
     hard_cap: Duration,
-    /// Задержка конца разговора после маршрута с коротким ответом.
-    end_delay: Duration,
-    /// Последняя активность в логе во время разговора: от неё считается страховка.
+    /// Последняя активность разговора: от неё считается страховка.
     last_activity: Mutex<Instant>,
 }
 
@@ -291,10 +219,10 @@ impl Default for Talk {
 
 impl Talk {
     pub fn new(failsafe: Duration) -> Self {
-        Talk::with_timing(failsafe, HARD_CAP, END_DELAY)
+        Talk::with_timing(failsafe, HARD_CAP)
     }
 
-    pub fn with_timing(failsafe: Duration, hard_cap: Duration, end_delay: Duration) -> Self {
+    pub fn with_timing(failsafe: Duration, hard_cap: Duration) -> Self {
         Talk {
             pause: Mutex::new(TalkPause::default()),
             cached: Mutex::new(SpotState::default()),
@@ -302,7 +230,6 @@ impl Talk {
             epoch: AtomicU64::new(0),
             failsafe,
             hard_cap,
-            end_delay,
             last_activity: Mutex::new(Instant::now()),
         }
     }
@@ -324,6 +251,11 @@ impl Talk {
     /// Как `defer`, но для последовательности команд.
     pub fn defer_seq(&self, ops: Vec<Op>) -> bool {
         self.pause.lock().unwrap().defer_seq(ops)
+    }
+
+    /// Музыка логически играет, хотя Soloist молчит: наша пауза под разговор или отложенный запуск.
+    pub fn holds(&self) -> bool {
+        self.pause.lock().unwrap().holds()
     }
 
     /// Наша пауза стоит (и запуск не отложен): после разговора музыка вернётся.
@@ -375,41 +307,21 @@ impl Talk {
                 });
             }
             Mark::End => self.end(player),
-            Mark::EndForget => self.end_with(player, true),
-            Mark::EndAfterAnswer => {
-                let epoch = self.epoch.load(Ordering::SeqCst);
-                let me = self.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(me.end_delay).await;
-                    // Новый разговор (или уже случившийся конец) отменяет отложенный конец.
-                    if me.epoch.load(Ordering::SeqCst) == epoch && me.in_talk() {
-                        me.end(player);
-                    }
-                });
-            }
         }
     }
 
-    /// Строка разговора в логе: разговор жив, страховка отсчитывается заново.
+    /// Разговор жив: страховка отсчитывается заново.
     pub fn activity(&self) {
         *self.last_activity.lock().unwrap() = Instant::now();
     }
 
     fn end(self: &Arc<Self>, player: Arc<dyn Player>) {
-        self.end_with(player, false);
-    }
-
-    /// `forget`: свою паузу не возобновлять (отложенный запуск всё равно выполнится).
-    fn end_with(self: &Arc<Self>, player: Arc<dyn Player>, forget: bool) {
         self.pause.lock().unwrap().finish();
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let me = self.clone();
         tokio::spawn(async move {
-            let _gate = me.gate.lock().await;
             // Под замком: пауза уже поставлена или не будет поставлена.
-            if forget {
-                me.pause.lock().unwrap().forget_pause();
-            }
+            let _gate = me.gate.lock().await;
             me.resume_after_talk(player).await;
         });
     }
@@ -454,102 +366,6 @@ impl Talk {
                 eprintln!("spotify-плагин: не удалось продолжить после разговора: {e}");
             }
         }
-    }
-
-    /// Фоновый цикл: читает лог каждые 150 мс и применяет метки.
-    pub fn spawn(self: Arc<Self>, soloist: Arc<Soloist>, log: PathBuf) -> tokio::task::JoinHandle<()> {
-        self.spawn_with(soloist, log)
-    }
-
-    pub fn spawn_with(self: Arc<Self>, player: Arc<dyn Player>, log: PathBuf) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut tail = LogTail::open(&log);
-            loop {
-                for line in tail.poll() {
-                    if self.in_talk() && is_activity(&line) {
-                        self.activity();
-                    }
-                    if let Some(m) = classify(&line) {
-                        self.handle(m, player.clone());
-                    }
-                }
-                tokio::time::sleep(POLL_EVERY).await;
-            }
-        })
-    }
-}
-
-const HEAD_LEN: usize = 64;
-
-/// Читает строки, дописанные в лог; переоткрывает при усечении, смене inode и подмене содержимого.
-pub struct LogTail {
-    path: PathBuf,
-    pos: u64,
-    ino: Option<u64>,
-    /// Первые байты файла: отпечаток, меняется при пересоздании с тем же inode.
-    head: Vec<u8>,
-    partial: Vec<u8>,
-}
-
-fn read_head(path: &Path) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(HEAD_LEN as u64).read_to_end(&mut buf);
-    }
-    buf
-}
-
-impl LogTail {
-    /// Начинает с конца существующего файла: старые разговоры не проигрываем.
-    pub fn open(path: impl AsRef<Path>) -> Self {
-        let path = path.as_ref().to_path_buf();
-        let (pos, ino, head) = match std::fs::metadata(&path) {
-            Ok(m) => (m.len(), Some(m.ino()), read_head(&path)),
-            Err(_) => (0, None, Vec::new()),
-        };
-        LogTail { path, pos, ino, head, partial: Vec::new() }
-    }
-
-    fn reset(&mut self) {
-        self.pos = 0;
-        self.ino = None;
-        self.head.clear();
-        self.partial.clear();
-    }
-
-    pub fn poll(&mut self) -> Vec<String> {
-        let Ok(meta) = std::fs::metadata(&self.path) else {
-            self.reset();
-            return Vec::new();
-        };
-        let head = read_head(&self.path);
-        let same_head = head.starts_with(&self.head);
-        if self.ino != Some(meta.ino()) || meta.len() < self.pos || !same_head {
-            self.reset();
-        }
-        self.ino = Some(meta.ino());
-        if head.len() > self.head.len() {
-            self.head = head;
-        }
-        if meta.len() == self.pos {
-            return Vec::new();
-        }
-        let Ok(mut f) = std::fs::File::open(&self.path) else { return Vec::new() };
-        if f.seek(SeekFrom::Start(self.pos)).is_err() {
-            return Vec::new();
-        }
-        let mut buf = Vec::new();
-        if f.take(meta.len() - self.pos).read_to_end(&mut buf).is_err() {
-            return Vec::new();
-        }
-        self.pos += buf.len() as u64;
-        self.partial.extend_from_slice(&buf);
-        let mut out = Vec::new();
-        while let Some(i) = self.partial.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=i).collect();
-            out.push(String::from_utf8_lossy(&line[..i]).into_owned());
-        }
-        out
     }
 }
 

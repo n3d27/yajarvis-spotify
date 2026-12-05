@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"method":"init","params":{"api":1,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 1);
-    assert!(reply["result"]["tools"].is_array());
+    assert_eq!(reply["result"]["tools"], json!([]));
 
     write_frame(&mut stdin, &json!({"method":"command","params":"привет"})).await.unwrap();
     assert_eq!(read_frame(&mut stdout).await.unwrap(), json!({"result":null}));
@@ -51,8 +51,23 @@ mod harness {
         std::fs::create_dir_all(solo.join("bin")).unwrap();
         let dir = solo.display();
         std::fs::write(solo.join("now.json"), "{}").unwrap();
-        std::fs::write(solo.join("scripts/control.sh"), format!("echo \"$*\" >> '{dir}/log'\n")).unwrap();
-        std::fs::write(solo.join("bin/soloist"), format!("#!/bin/sh\ncat '{dir}/now.json'\n")).unwrap();
+        std::fs::write(
+            solo.join("scripts/control.sh"),
+            format!(
+                "echo \"$*\" >> '{dir}/log'\n\
+                 case \"$1\" in\n\
+                 pause) [ -f '{dir}/paused.json' ] && cp '{dir}/paused.json' '{dir}/now.json';;\n\
+                 play) [ -f '{dir}/playing.json' ] && cp '{dir}/playing.json' '{dir}/now.json';;\n\
+                 esac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        // `soloist ctl -w <addr> <команда> …`: `now` читает now.json, остальное пишется в журнал.
+        std::fs::write(
+            solo.join("bin/soloist"),
+            format!("#!/bin/sh\nshift 3\nif [ \"$1\" = now ]; then cat '{dir}/now.json'; else echo \"ctl $*\" >> '{dir}/log'; fi\n"),
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(solo.join("bin/soloist"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -61,8 +76,7 @@ mod harness {
         start_with(tag, soloist_dir, json!({})).await
     }
 
-    /// `extra` дополняет настройки; `pause_on_talk: true` включает наблюдатель за журналом
-    /// (`<root>/jarvisd.log`, путь запасного варианта ядра).
+    /// `extra` дополняет настройки.
     pub async fn start_with(tag: &str, soloist_dir: Option<&str>, extra: Value) -> Plug {
         let root = std::env::temp_dir().join(format!("spotify-plugin-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -80,7 +94,6 @@ mod harness {
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        std::fs::write(root.join("jarvisd.log"), "").unwrap();
         let mut settings = json!({"soloist_dir": sdir, "pause_on_talk": false, "login_page": false, "liked_uri": "spotify:user:fake:collection"});
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
@@ -96,14 +109,19 @@ mod harness {
             write_frame(&mut self.stdin, &json!({"method":method,"params":params})).await.unwrap();
             read_frame(&mut self.stdout).await.unwrap()["result"].clone()
         }
-        pub async fn tool(&mut self, name: &str, args: Value) -> String {
-            self.call("tool", json!({"name":name,"arguments":args})).await.as_str().unwrap().to_string()
+        pub async fn music(&mut self, op: &str, args: Value) -> Value {
+            self.call("music", json!({"op":op,"args":args})).await
         }
-        /// Дописать строку в журнал ядра с временем, как делает ядро.
-        pub fn core_log(&self, msg: &str) {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(self.root.join("jarvisd.log")).unwrap();
-            writeln!(f, "2026/11/24 20:15:03 {msg}").unwrap();
+        pub async fn volume(&mut self, v: f64) {
+            assert_eq!(self.call("volume", json!({"v":v})).await, json!(null));
+        }
+        /// Soloist играет трек из фикстуры; пауза и play в control.sh переключают его состояние.
+        pub fn playing(&self) {
+            let paused = include_str!("fixtures/now_playing.json");
+            let playing = paused.replacen("\"status\":\"paused\"", "\"status\":\"playing\"", 1);
+            std::fs::write(self.solo.join("now.json"), &playing).unwrap();
+            std::fs::write(self.solo.join("playing.json"), &playing).unwrap();
+            std::fs::write(self.solo.join("paused.json"), paused).unwrap();
         }
         pub fn log(&self) -> Vec<String> {
             std::fs::read_to_string(self.solo.join("log")).unwrap_or_default().lines().map(String::from).collect()
@@ -123,18 +141,21 @@ mod harness {
     }
 }
 
+use std::time::Duration;
+
+const NO_KEYS: &str = "Spotify не ответил: нет ключей.";
+const SOLOIST_DOWN: &str = "Spotify не отвечает: Soloist не запущен или не установлен.";
+const LOGGED_OUT: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите эту колонку в списке устройств — один раз, дальше колонка войдёт сама.";
+const LIKED: &str = "spotify:user:fake:collection";
+
+async fn ms(n: u64) {
+    tokio::time::sleep(Duration::from_millis(n)).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn tools_are_listed_with_exact_names() {
+async fn no_tools_any_more() {
     let p = harness::start("tools", None).await;
-    let names: Vec<&str> = p.tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["spotify_play", "spotify_control"]);
-    for t in p.tools.as_array().unwrap() {
-        assert_eq!(t["type"], "function");
-        assert!(t["parameters"].is_object());
-    }
-    assert!(p.tools[0]["description"].as_str().unwrap().starts_with("Spotify — основной источник музыки."));
-    assert!(p.tools[1]["description"].as_str().unwrap().contains("всегда предыдущий трек"));
-    assert_eq!(p.tools[0]["parameters"]["required"], json!(["kind"]));
+    assert_eq!(p.tools, json!([]));
     p.finish().await;
 }
 
@@ -143,141 +164,190 @@ async fn command_unknown_is_null_fast() {
     let mut p = harness::start("cmdnull", None).await;
     let t = std::time::Instant::now();
     assert_eq!(p.call("command", json!("какая погода")).await, json!(null));
-    assert!(t.elapsed().as_millis() < 200);
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn command_like_needs_track() {
-    let mut p = harness::start("cmdlike", None).await;
+    assert_eq!(p.call("command", json!("включи кино")).await, json!(null));
     assert_eq!(p.call("command", json!("лайк")).await, json!(null));
+    assert!(t.elapsed().as_millis() < 300);
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn command_liked_answers_at_once_and_plays_in_background() {
+async fn shuffle_phrase_only_while_spotify_plays() {
+    let mut p = harness::start("shuffle", None).await;
+    assert_eq!(p.call("command", json!("перемешай")).await, json!(null));
+    p.playing();
+    assert_eq!(p.call("command", json!("перемешай")).await, json!({"handled": true, "answer": "Перемешал."}));
+    assert_eq!(p.wait_log(1).await, ["shuffle on"]);
+    // Ядро переключилось на другой источник: «перемешай» уже не наше.
+    p.music("stop", json!(null)).await;
+    assert_eq!(p.call("command", json!("по порядку")).await, json!(null));
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn service_phrase_answers_at_once_with_state() {
     let mut p = harness::start("cmdliked", None).await;
     let t = std::time::Instant::now();
-    assert_eq!(p.call("command", json!("мое любимое")).await, json!("Включил любимое в Spotify."));
+    let r = p.call("command", json!("включи мое любимое в спотифай")).await;
     assert!(t.elapsed().as_millis() < 1500);
-    let log = p.wait_log(2).await;
-    assert_eq!(log, ["shuffle off", "play spotify:user:fake:collection"]);
+    assert_eq!(r["handled"], true);
+    assert_eq!(r["answer"], "Включаю любимое в Spotify.");
+    assert_eq!(r["state"]["playing"], true);
+    assert_eq!(r["state"]["active"], true);
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn play_liked_turns_shuffle_off() {
+async fn service_phrase_without_keys_says_so() {
+    let mut p = harness::start("cmdnokeys", None).await;
+    let r = p.call("command", json!("включи кино в спотифае")).await;
+    assert_eq!(r, json!({"handled": true, "answer": NO_KEYS}));
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn play_liked_turns_shuffle_off_and_returns_track() {
     let mut p = harness::start("liked", None).await;
-    let r = p.tool("spotify_play", json!({"kind":"liked"})).await;
-    assert_eq!(r, "Включил любимое в Spotify.");
-    assert_eq!(p.log(), ["shuffle off", "play spotify:user:fake:collection"]);
+    let r = p.music("play_liked", json!({"shuffle": false, "queue": false})).await;
+    assert_eq!(r["value"]["ID"], LIKED);
+    assert_eq!(r["value"]["Title"], "Любимое");
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(p.log(), ["shuffle off", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn play_liked_shuffle_turns_shuffle_on() {
     let mut p = harness::start("likedsh", None).await;
-    let r = p.tool("spotify_play", json!({"kind":"liked_shuffle"})).await;
-    assert_eq!(r, "Включил любимое вперемешку в Spotify.");
-    assert_eq!(p.log(), ["shuffle on", "play spotify:user:fake:collection"]);
+    p.music("play_liked", json!({"shuffle": true})).await;
+    assert_eq!(p.log(), ["shuffle on", format!("play {LIKED}").as_str()]);
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn play_without_keys_says_so() {
+async fn play_without_keys_is_an_error() {
     let mut p = harness::start("nokeys", None).await;
-    let r = p.tool("spotify_play", json!({"kind":"track","query":"что угодно"})).await;
-    assert_eq!(r, "Spotify не ответил: нет ключей.");
+    let r = p.music("play", json!({"query": "что угодно"})).await;
+    assert_eq!(r["error"], NO_KEYS);
+    assert!(r["state"].is_object());
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn control_prev_reaches_previous() {
-    let mut p = harness::start("prev", None).await;
-    p.tool("spotify_control", json!({"command":"prev"})).await;
-    assert_eq!(p.log(), ["prev"]);
+async fn transport_ops_reach_soloist() {
+    let mut p = harness::start("transport", None).await;
+    p.playing();
+    assert_eq!(p.music("prev", json!(null)).await["value"], true);
+    assert_eq!(p.music("next", json!(null)).await["value"], true);
+    assert_eq!(p.music("pause", json!(null)).await["value"], true);
+    assert_eq!(p.music("resume", json!(null)).await["value"], true);
+    p.music("repeat", json!({"on": true})).await;
+    p.music("repeat", json!({"on": false})).await;
+    // Фикстура стоит на 62.762 с.
+    p.music("seek", json!({"delta": 10})).await;
+    p.music("seek", json!({"abs": 5})).await;
+    assert_eq!(p.log(), ["prev", "next", "pause", "play", "repeat track", "repeat off", "ctl seek 72762", "ctl seek 5000"]);
     p.finish().await;
 }
 
-const NO_KEYS_TAIL: &str = " Ключей Spotify нет — поиск и лайки недоступны.";
-const NO_WATCH_TAIL: &str = " Пауза на время разговора выключена.";
-
 #[tokio::test(flavor = "current_thread")]
-async fn control_status_reads_now() {
-    let mut p = harness::start("status", None).await;
+async fn state_and_snapshot_read_now() {
+    let mut p = harness::start("state", None).await;
     std::fs::write(p.solo.join("now.json"), include_str!("fixtures/now_playing.json")).unwrap();
-    assert_eq!(
-        p.tool("spotify_control", json!({"command":"status"})).await,
-        format!("На паузе «ONLY POSITIVE» — Endspiel, TumaniYO.{NO_KEYS_TAIL}{NO_WATCH_TAIL}")
-    );
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!(st["active"], true);
+    assert_eq!(st["paused"], true);
+    assert_eq!(st["playing"], false);
+    assert_eq!(st["cur"]["Title"], "ONLY POSITIVE");
+    assert_eq!(st["cur"]["Author"], "Endspiel, TumaniYO");
+    let snap = p.music("snapshot", json!(null)).await["value"].clone();
+    assert_eq!(snap["source"], "spotify");
+    assert_eq!(snap["track"]["Title"], "ONLY POSITIVE");
+    assert_eq!(snap["cover"], "https://i.scdn.co/image/large");
+    assert_eq!(snap["error"], "");
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn status_healthy_has_no_suffixes() {
-    let mut p = harness::start_with("statusok", None, json!({"client_id":"a","client_secret":"b","pause_on_talk":true})).await;
-    std::fs::write(p.solo.join("now.json"), include_str!("fixtures/now_playing.json")).unwrap();
-    assert_eq!(p.tool("spotify_control", json!({"command":"status"})).await, "На паузе «ONLY POSITIVE» — Endspiel, TumaniYO.");
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn status_nothing_playing() {
-    let mut p = harness::start_with("statusidle", None, json!({"client_id":"a","client_secret":"b","pause_on_talk":true})).await;
-    std::fs::write(p.solo.join("now.json"), "{}").unwrap();
-    assert_eq!(p.tool("spotify_control", json!({"command":"status"})).await, "Spotify сейчас ничего не играет.");
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn status_soloist_down() {
-    let mut p = harness::start_with("statusdown", Some("/nonexistent"), json!({"client_id":"a","client_secret":"b","pause_on_talk":true})).await;
-    assert_eq!(
-        p.tool("spotify_control", json!({"command":"status"})).await,
-        "Spotify не отвечает: Soloist не запущен или не установлен."
-    );
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn status_reports_missing_keys_and_watcher_off() {
-    let mut p = harness::start_with("statusflags", None, json!({"client_id":"a","client_secret":"b"})).await;
-    std::fs::write(p.solo.join("now.json"), "{}").unwrap();
-    assert_eq!(p.tool("spotify_control", json!({"command":"status"})).await, format!("Spotify сейчас ничего не играет.{NO_WATCH_TAIL}"));
-    p.finish().await;
-    let mut p = harness::start_with("statusflags2", None, json!({"pause_on_talk":true})).await;
-    std::fs::write(p.solo.join("now.json"), "{}").unwrap();
-    assert_eq!(p.tool("spotify_control", json!({"command":"status"})).await, format!("Spotify сейчас ничего не играет.{NO_KEYS_TAIL}"));
-    p.finish().await;
-}
-
-fn playing_now() -> String {
-    include_str!("fixtures/now_playing.json").replacen("\"status\":\"paused\"", "\"status\":\"playing\"", 1)
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn no_soloist_answers_error_within_timeout() {
-    let mut p = harness::start("nosolo", Some("/nonexistent")).await;
+async fn soloist_down_is_inactive_with_error_in_snapshot() {
+    let mut p = harness::start("down", Some("/nonexistent")).await;
     let t = std::time::Instant::now();
-    let r = p.tool("spotify_control", json!({"command":"status"})).await;
-    assert!(r.starts_with("Spotify не отвечает"), "{r}");
-    let r2 = p.tool("spotify_control", json!({"command":"pause"})).await;
-    assert!(r2.starts_with("Spotify"), "{r2}");
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], false);
+    assert_eq!(p.music("snapshot", json!(null)).await["value"]["error"], SOLOIST_DOWN);
+    assert_eq!(p.music("pause", json!(null)).await["error"], SOLOIST_DOWN);
     assert!(t.elapsed().as_secs() < 9);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_pauses_and_goes_inactive_until_next_play() {
+    let mut p = harness::start("stop", None).await;
+    p.playing();
+    let r = p.music("stop", json!(null)).await;
+    assert_eq!(r["value"], true);
+    assert_eq!(r["state"]["active"], false);
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], false);
+    assert_eq!(p.log(), ["pause"]);
+    p.music("resume", json!(null)).await;
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_op_is_reported_so_core_falls_back() {
+    let mut p = harness::start("unknown", None).await;
+    let r = p.music("propose", json!({"query": "x"})).await;
+    assert!(r["error"].as_str().unwrap().contains("неизвестная команда"), "{r}");
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn talk_pauses_and_resumes_but_stays_playing_for_core() {
+    let mut p = harness::start_with("talk", None, json!({"pause_on_talk": true})).await;
+    p.playing();
+    p.volume(0.18).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    ms(100).await;
+    // Ядро шлёт `volume`, только пока считает, что музыка играет.
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((st["playing"].clone(), st["paused"].clone()), (json!(true), json!(false)));
+    p.volume(0.95).await;
+    assert_eq!(p.wait_log(2).await, ["pause", "play"]);
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn talk_pause_off_ignores_volume() {
+    let mut p = harness::start("talkoff", None).await;
+    p.playing();
+    p.volume(0.18).await;
+    ms(400).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn user_pause_mid_talk_is_not_undone() {
+    let mut p = harness::start_with("talkuser", None, json!({"pause_on_talk": true})).await;
+    p.playing();
+    p.volume(0.18).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    p.music("pause", json!(null)).await;
+    p.volume(0.95).await;
+    ms(400).await;
+    assert_eq!(p.log(), ["pause", "pause"]);
     p.finish().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn resume_during_talk_waits_for_the_end() {
     let mut p = harness::start_with("resume", None, json!({"pause_on_talk": true})).await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    p.core_log("Джарвис: активация (слово, уверенность 1.00)");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let r = p.tool("spotify_control", json!({"command":"resume"})).await;
-    assert_eq!(r, "Продолжаю. Включу после ответа.");
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    p.volume(0.18).await;
+    ms(300).await;
+    assert_eq!(p.music("resume", json!(null)).await["value"], true);
+    ms(300).await;
     assert!(p.log().is_empty(), "{:?}", p.log());
-    p.core_log("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
+    p.volume(0.95).await;
     assert_eq!(p.wait_log(1).await, ["play"]);
     p.finish().await;
 }
@@ -285,35 +355,16 @@ async fn resume_during_talk_waits_for_the_end() {
 #[tokio::test(flavor = "current_thread")]
 async fn next_during_talk_makes_no_sound_before_the_end() {
     let mut p = harness::start_with("nexttalk", None, json!({"pause_on_talk": true})).await;
-    std::fs::write(p.solo.join("now.json"), playing_now()).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    p.core_log("Джарвис: активация (слово, уверенность 1.00)");
+    p.playing();
+    p.volume(0.18).await;
     assert_eq!(p.wait_log(1).await, ["pause"]);
-    let r = p.tool("spotify_control", json!({"command":"next"})).await;
-    assert_eq!(r, "Следующий трек. Включу после ответа.");
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    p.music("next", json!(null)).await;
+    ms(300).await;
     assert_eq!(p.log(), ["pause"]);
-    p.core_log("Джарвис: «включи свет» → Алисе (голос, 0.30 с)");
+    p.volume(0.95).await;
     assert_eq!(p.wait_log(3).await, ["pause", "next", "play"]);
     p.finish().await;
 }
-
-#[tokio::test(flavor = "current_thread")]
-async fn deferred_fast_command_plays_after_route_end() {
-    let mut p = harness::start_with("deferfast", None, json!({"pause_on_talk": true})).await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    p.core_log("Джарвис: активация (слово, уверенность 1.00)");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(p.call("command", json!("мое любимое")).await, json!("Включил любимое в Spotify."));
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
-    p.core_log("Джарвис: «мое любимое» → плагин (голос)");
-    p.core_log("Джарвис: ответ «Включил любимое в Spotify.»");
-    assert_eq!(p.wait_log(2).await, ["shuffle off", "play spotify:user:fake:collection"]);
-    p.finish().await;
-}
-
-const LOGGED_OUT: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите эту колонку в списке устройств — один раз, дальше колонка войдёт сама.";
 
 /// Заглушка вышедшего из Spotify Soloist: `Error: not logged in`, код 3.
 fn logged_out(solo: &std::path::Path) {
@@ -324,11 +375,12 @@ fn logged_out(solo: &std::path::Path) {
 async fn logged_out_soloist_is_reported_not_played() {
     let mut p = harness::start("loggedout", None).await;
     logged_out(&p.solo);
-    assert_eq!(p.tool("spotify_play", json!({"kind":"liked"})).await, LOGGED_OUT);
-    assert_eq!(p.tool("spotify_control", json!({"command":"status"})).await, format!("{LOGGED_OUT}{NO_KEYS_TAIL}{NO_WATCH_TAIL}"));
-    assert_eq!(p.tool("spotify_control", json!({"command":"pause"})).await, LOGGED_OUT);
-    assert_eq!(p.call("command", json!("мое любимое")).await, json!(LOGGED_OUT));
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(p.music("play_liked", json!({"shuffle": false})).await["error"], LOGGED_OUT);
+    assert_eq!(p.music("pause", json!(null)).await["error"], LOGGED_OUT);
+    assert_eq!(p.music("snapshot", json!(null)).await["value"]["error"], LOGGED_OUT);
+    let r = p.call("command", json!("включи мое любимое в спотифай")).await;
+    assert_eq!(r, json!({"handled": true, "answer": LOGGED_OUT}));
+    ms(300).await;
     assert!(p.log().is_empty(), "{:?}", p.log());
     p.finish().await;
 }
@@ -339,22 +391,8 @@ async fn logged_out_names_the_device_from_settings() {
     logged_out(&p.solo);
     std::fs::create_dir_all(p.solo.join("data")).unwrap();
     std::fs::write(p.solo.join("data/settings"), "{\"device_name\":\"Кухня\"}").unwrap();
-    let r = p.tool("spotify_play", json!({"kind":"liked"})).await;
-    assert!(r.contains("выберите устройство «Кухня» — один раз"), "{r}");
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn logged_out_midtalk_is_not_deferred() {
-    let mut p = harness::start_with("loggedouttalk", None, json!({"pause_on_talk": true})).await;
-    logged_out(&p.solo);
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    p.core_log("Джарвис: активация (слово, уверенность 1.00)");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert_eq!(p.tool("spotify_play", json!({"kind":"liked"})).await, LOGGED_OUT);
-    p.core_log("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
+    let r = p.music("play_liked", json!({"shuffle": false})).await;
+    assert!(r["error"].as_str().unwrap().contains("выберите устройство «Кухня» — один раз"), "{r}");
     p.finish().await;
 }
 
@@ -362,11 +400,11 @@ async fn logged_out_midtalk_is_not_deferred() {
 fn settings_json_is_valid_manifest() {
     let m: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     for (k, v) in [("id", "spotify"), ("name", "Spotify"), ("kind", "rust"), ("arch", "arm64"), ("category", "media"),
-        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.10.16"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
+        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.10.28"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 1);
-    assert_eq!(m["provides"], serde_json::json!(["tools", "commands"]));
+    assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
     let keys: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys, ["client_id", "client_secret", "refresh_token", "liked_uri", "soloist_dir", "pause_on_talk", "login_page"]);
     let types: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["type"].as_str().unwrap()).collect();
@@ -374,6 +412,6 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"][4]["default"], "/data/opt/soloist");
     assert_eq!(m["settings"][5]["default"], true);
     assert_eq!(m["settings"][6]["default"], true);
-    assert_eq!(m["version"], "0.2.0");
+    assert_eq!(m["version"], "0.3.0");
     assert!(m["description"].as_str().unwrap().contains("8899"));
 }

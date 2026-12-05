@@ -27,6 +27,8 @@ pub struct SpotState {
     pub dur_ms: u64,
     pub context: String,
     pub shuffle: bool,
+    /// `off`, `context` или `track`.
+    pub repeat: String,
 }
 
 /// Разбор `soloist ctl now --json`. Мусор и состояние без трека — `None`.
@@ -78,6 +80,7 @@ pub fn parse_now(json: &str) -> Option<SpotState> {
         dur_ms: deco.and_then(|d| d.pointer("/playback/duration_ms")).and_then(Value::as_u64).unwrap_or(0),
         context: v.pointer("/context/uri").and_then(Value::as_str).unwrap_or("").to_string(),
         shuffle: v.pointer("/options/shuffle").and_then(Value::as_bool).unwrap_or(false),
+        repeat: v.pointer("/options/repeat").and_then(Value::as_str).unwrap_or("off").to_string(),
     })
 }
 
@@ -107,6 +110,10 @@ pub enum Op {
     Prev,
     Shuffle(bool),
     Seek(u64),
+    /// Повтор текущего трека: вкл. — `track`, выкл. — `off`.
+    Repeat(bool),
+    /// Добавить в очередь.
+    Queue(String),
 }
 
 /// Ответ Soloist на опрос состояния.
@@ -296,6 +303,10 @@ impl Soloist {
         if let Op::Seek(ms) = op {
             return self.ctl(&["seek", &ms.to_string()], CALL_TIMEOUT).await.map(|_| ());
         }
+        if let Op::Queue(uri) = &op {
+            return self.ctl(&["add-to-queue", uri], CALL_TIMEOUT).await.map(|_| ());
+        }
+        let mode = |on: bool| if on { "track" } else { "off" };
         if self.control_sh().is_file() {
             return match &op {
                 Op::Play(Some(uri)) => self.control(&["play", uri]).await,
@@ -304,7 +315,8 @@ impl Soloist {
                 Op::Next => self.control(&["next"]).await,
                 Op::Prev => self.control(&["prev"]).await,
                 Op::Shuffle(on) => self.control(&["shuffle", if *on { "on" } else { "off" }]).await,
-                Op::Seek(_) => unreachable!(),
+                Op::Repeat(on) => self.control(&["repeat", mode(*on)]).await,
+                Op::Seek(_) | Op::Queue(_) => unreachable!(),
             };
         }
         match &op {
@@ -333,7 +345,8 @@ impl Soloist {
                 self.ctl(&["prev"], CALL_TIMEOUT).await
             }
             Op::Shuffle(on) => self.ctl(&["shuffle", if *on { "on" } else { "off" }], CALL_TIMEOUT).await,
-            Op::Seek(_) => unreachable!(),
+            Op::Repeat(on) => self.ctl(&["repeat", mode(*on)], CALL_TIMEOUT).await,
+            Op::Seek(_) | Op::Queue(_) => unreachable!(),
         }
         .map(|_| ())
     }
