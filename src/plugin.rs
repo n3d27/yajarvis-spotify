@@ -18,8 +18,16 @@ use std::time::{Duration, Instant};
 const COMMAND_BUDGET: Duration = Duration::from_millis(1500);
 /// Проверка Soloist перед быстрым запуском внутри `COMMAND_BUDGET`.
 const PLAY_REACH_BUDGET: Duration = Duration::from_millis(1100);
-/// Ядро ждёт `state` и `snapshot` 3 с и опрашивает раз в секунду: отвечаем раньше, хоть из кэша.
-const STATE_BUDGET: Duration = Duration::from_millis(2500);
+/// Ядро убивает плагин без перезапуска, если тот хоть раз не ответил в срок (`state` — 3 с,
+/// транспорт — 10 с, лайк — 30 с, запуск — 70 с). Наши потолки заметно ниже.
+const STATE_BUDGET: Duration = Duration::from_millis(1500);
+const TRANSPORT_BUDGET: Duration = Duration::from_secs(5);
+const LIKE_BUDGET: Duration = Duration::from_secs(20);
+const PLAY_BUDGET: Duration = Duration::from_secs(55);
+/// Кэш состояния Soloist свежий столько; старше — обновляется в фоне.
+const FRESH_FOR: Duration = Duration::from_millis(800);
+/// Кэш старше этого перед командой обновляем, подождав не дольше `STATE_BUDGET`.
+const STALE_AFTER: Duration = Duration::from_secs(5);
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 const STARTING_FOR: Duration = Duration::from_secs(8);
 const NO_KEYS: &str = "Spotify не ответил: нет ключей.";
@@ -98,8 +106,22 @@ struct Flags {
     /// Ядро остановило источник; сбрасывается любым запуском.
     stopped: bool,
     starting: Option<Starting>,
-    /// Последнее известное состояние: ответ ядру, если Soloist не уложился.
-    last: Option<SpotState>,
+}
+
+/// Последний опрос Soloist: ядру отвечаем из него, не дожидаясь Soloist.
+#[derive(Clone, Default)]
+struct Seen {
+    sp: Option<SpotState>,
+    /// Soloist не отвечает или вышел из Spotify: готовая фраза.
+    err: Option<String>,
+    at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Cache {
+    seen: Mutex<Seen>,
+    /// Опрос уже идёт.
+    busy: AtomicBool,
 }
 
 /// Что включить: команды Soloist, ожидаемое перемешивание, подпись и uri.
@@ -115,6 +137,9 @@ struct Shared {
     ctx: Arc<Ctx>,
     talk: Arc<Talk>,
     flags: Arc<Mutex<Flags>>,
+    cache: Arc<Cache>,
+    /// Команды Soloist по очереди, в фоне: ответ ядру не ждёт их.
+    queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
     /// Пауза на время разговора включена в настройках.
     pause_on_talk: Arc<AtomicBool>,
 }
@@ -148,7 +173,7 @@ impl Shared {
     /// Запуск. Во время разговора не играет сразу, а откладывает на его конец.
     async fn start(&self, plan: Plan) -> Result<Plan, String> {
         let c = &self.ctx;
-        if let Some(r) = c.unreachable_reply(&c.soloist.reach().await) {
+        if let Some(r) = self.seen_fresh().await.err {
             return Err(r);
         }
         {
@@ -174,13 +199,65 @@ impl Shared {
         self.start(plan).await
     }
 
-    /// Простая команда Soloist после проверки, что он может её выполнить.
-    async fn transport(&self, op: Op) -> Result<(), String> {
-        let c = &self.ctx;
-        if let Some(r) = c.unreachable_reply(&c.soloist.reach().await) {
-            return Err(r);
+    /// Опросить Soloist и запомнить ответ. Параллельно идёт не больше одного опроса.
+    async fn refresh(&self) {
+        if self.cache.busy.swap(true, Ordering::AcqRel) {
+            return;
         }
-        c.soloist.cmd(op).await.map_err(|e| fail(&e))
+        let c = &self.ctx;
+        let reach = c.soloist.reach().await;
+        let seen = match reach {
+            Reach::Up(sp) => Seen { sp: sp.filter(|s| !s.status.is_empty()), err: None, at: Some(Instant::now()) },
+            other => Seen { sp: None, err: c.unreachable_reply(&other), at: Some(Instant::now()) },
+        };
+        *self.cache.seen.lock().unwrap() = seen;
+        self.cache.busy.store(false, Ordering::Release);
+    }
+
+    /// Состояние без ожидания: из кэша; несвежий кэш обновляется в фоне.
+    fn seen(&self) -> Seen {
+        let seen = self.cache.seen.lock().unwrap().clone();
+        if seen.at.is_none_or(|t| t.elapsed() >= FRESH_FOR) {
+            let me = self.clone();
+            tokio::spawn(async move { me.refresh().await });
+        }
+        seen
+    }
+
+    /// Как `seen`, но пустой или старый кэш сначала обновляет, ожидая не дольше `STATE_BUDGET`.
+    async fn seen_fresh(&self) -> Seen {
+        self.seen_within(STALE_AFTER).await
+    }
+
+    /// Как `seen_fresh`, но кэш старше `age` считается старым.
+    async fn seen_within(&self, age: Duration) -> Seen {
+        let stale = self.cache.seen.lock().unwrap().at.is_none_or(|t| t.elapsed() >= age);
+        if stale {
+            let me = self.clone();
+            let _ = tokio::time::timeout(STATE_BUDGET, tokio::spawn(async move { me.refresh().await })).await;
+        }
+        self.seen()
+    }
+
+    /// Поправить кэш сразу после команды, не дожидаясь опроса.
+    fn assume(&self, status: &str) {
+        if let Some(sp) = self.cache.seen.lock().unwrap().sp.as_mut() {
+            sp.status = status.into();
+        }
+    }
+
+    /// Команда Soloist в очередь. Ошибка — только если Soloist заведомо недоступен.
+    async fn transport(&self, op: Op) -> Result<(), String> {
+        if let Some(e) = self.seen_fresh().await.err {
+            return Err(e);
+        }
+        match &op {
+            Op::Pause => self.assume("paused"),
+            Op::Resume | Op::Play(_) => self.assume("playing"),
+            _ => {}
+        }
+        let _ = self.queue.send((self.ctx.soloist.clone(), op));
+        Ok(())
     }
 
     async fn like(&self, on: bool, id: &str) -> Result<(), String> {
@@ -191,33 +268,16 @@ impl Shared {
         let uri = if id.starts_with("spotify:track:") {
             id.to_string()
         } else {
-            let reach = c.soloist.reach().await;
-            if let Some(r) = c.unreachable_reply(&reach) {
-                return Err(r);
+            let seen = self.seen_fresh().await;
+            if let Some(e) = seen.err {
+                return Err(e);
             }
-            let Reach::Up(Some(SpotState { uri, .. })) = reach else {
-                return Err(NOTHING.into());
-            };
-            uri
+            match seen.sp {
+                Some(sp) => sp.uri,
+                None => return Err(NOTHING.into()),
+            }
         };
         web::like(&c.keys, &uri, on, &c.store).await.map_err(|e| fail(&e))
-    }
-
-    /// Состояние Soloist для ядра, не дольше `STATE_BUDGET`; не успел — последнее известное.
-    async fn now(&self) -> (Option<SpotState>, Option<String>) {
-        let c = &self.ctx;
-        match tokio::time::timeout(STATE_BUDGET, c.soloist.reach()).await {
-            Ok(Reach::Up(sp)) => {
-                let sp = sp.filter(|s| !s.status.is_empty());
-                self.flags.lock().unwrap().last = sp.clone();
-                (sp, None)
-            }
-            Ok(other) => {
-                self.flags.lock().unwrap().last = None;
-                (None, c.unreachable_reply(&other))
-            }
-            Err(_) => (self.flags.lock().unwrap().last.clone(), None),
-        }
     }
 
     fn view(&self, sp: Option<&SpotState>) -> View {
@@ -237,23 +297,44 @@ impl Shared {
         }
     }
 
-    async fn remote(&self) -> Value {
-        let (sp, _) = self.now().await;
+    fn remote(&self) -> Value {
+        let sp = self.seen().sp;
         music::remote(sp.as_ref(), &self.view(sp.as_ref()))
     }
 
-    /// RPC `music`: `{value, state}` или `{error, state}`.
+    /// RPC `music`: `{value, state}` или `{error, state}`. Всегда укладывается в срок ядра.
     async fn music(&self, params: &Value) -> Value {
         let req = music::parse(params);
+        let budget = match &req {
+            Req::State | Req::Snapshot => STATE_BUDGET,
+            Req::Like { .. } => LIKE_BUDGET,
+            Req::Play { .. } | Req::PlayId { .. } | Req::PlayLiked { .. } | Req::PlayPlaylist { .. } | Req::Related | Req::Enqueue { .. } => PLAY_BUDGET,
+            _ => TRANSPORT_BUDGET,
+        };
+        let out = tokio::time::timeout(budget, self.op(req)).await.unwrap_or_else(|_| Err(fail("слишком долго")));
+        match out {
+            Ok(Done::Raw(v)) => v,
+            Ok(Done::Value(value)) => json!({"value": value, "state": self.remote()}),
+            Err(e) => json!({"error": e, "state": self.remote()}),
+        }
+    }
+
+    async fn op(&self, req: Req) -> Result<Done, String> {
         let out: Result<Value, String> = match req {
-            Req::State => return json!({"state": self.remote().await}),
+            Req::State => {
+                // Первый опрос после запуска подождём: иначе ядро решит, что ничего не играет.
+                if self.cache.seen.lock().unwrap().at.is_none() {
+                    self.seen_fresh().await;
+                }
+                return Ok(Done::Raw(json!({"state": self.remote()})));
+            }
             Req::Snapshot => {
-                let (sp, err) = self.now().await;
-                let mut v = music::snapshot(sp.as_ref(), &self.view(sp.as_ref()), self.ctx.keys.has_user());
-                if let Some(e) = err {
+                let seen = self.seen_fresh().await;
+                let mut v = music::snapshot(seen.sp.as_ref(), &self.view(seen.sp.as_ref()), self.ctx.keys.has_user());
+                if let Some(e) = seen.err {
                     v["error"] = json!(e);
                 }
-                return json!({"value": v});
+                return Ok(Done::Raw(json!({"value": v})));
             }
             Req::Play { query } if query.is_empty() => Err("Что включить в Spotify?".into()),
             Req::Play { query } => self.play(Want::Find(Kind::Any), &query).await.map(Plan::track),
@@ -321,7 +402,7 @@ impl Shared {
                 }
             }
             Req::Seek { delta, abs } => {
-                let pos = self.now().await.0.map_or(0, |s| s.pos_ms);
+                let pos = self.seen().sp.map_or(0, |s| s.pos_ms);
                 match music::seek_target(pos, delta, abs) {
                     Some(ms) => self.transport(Op::Seek(ms)).await.map(|()| json!(true)),
                     None => Err(UNKNOWN.into()),
@@ -331,11 +412,7 @@ impl Shared {
             Req::Like { on, id } => self.like(on, &id).await.map(|()| json!(true)),
             Req::Unknown(_) => Err(UNKNOWN.into()),
         };
-        let state = self.remote().await;
-        match out {
-            Ok(value) => json!({"value": value, "state": state}),
-            Err(e) => json!({"error": e, "state": state}),
-        }
+        out.map(Done::Value)
     }
 
     /// RPC `volume`: ядро приглушает музыку на время разговора. Мы вместо этого ставим паузу.
@@ -356,17 +433,11 @@ impl Shared {
                 if self.flags.lock().unwrap().stopped {
                     return None;
                 }
-                let reach = tokio::time::timeout(PLAY_REACH_BUDGET, self.ctx.soloist.reach()).await.ok()?;
-                let Reach::Up(Some(sp)) = reach else { return None };
+                let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
                 if sp.status != "playing" && !self.talk.holds() {
                     return None;
                 }
-                let soloist = self.ctx.soloist.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = soloist.cmd(Op::Shuffle(on)).await {
-                        eprintln!("spotify-плагин: перемешивание не удалось: {e}");
-                    }
-                });
+                let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
                 let answer = if on { "Перемешал." } else { "Включил по порядку." };
                 Some(json!({"handled": true, "answer": answer}))
             }
@@ -375,8 +446,8 @@ impl Shared {
                     return Some(json!({"handled": true, "answer": NO_KEYS}));
                 }
                 // Играть нечем — говорим сразу, не обещая «Включаю». Не уложились в бюджет — null.
-                let reach = tokio::time::timeout(PLAY_REACH_BUDGET, self.ctx.soloist.reach()).await.ok()?;
-                if let Some(r) = self.ctx.unreachable_reply(&reach) {
+                let seen = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_fresh()).await.ok()?;
+                if let Some(r) = seen.err {
                     return Some(json!({"handled": true, "answer": r}));
                 }
                 let (answer, label) = match want {
@@ -402,6 +473,34 @@ impl Shared {
             }
         }
     }
+}
+
+/// Результат операции: готовый ответ ядру или `value` к нему.
+enum Done {
+    Raw(Value),
+    Value(Value),
+}
+
+/// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
+fn spawn_queue(cache: Arc<Cache>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Arc<Soloist>, Op)>();
+    tokio::spawn(async move {
+        while let Some((soloist, op)) = rx.recv().await {
+            if let Err(e) = soloist.cmd(op).await {
+                eprintln!("spotify-плагин: {e}");
+            }
+            if rx.is_empty() {
+                // Свежее состояние после серии команд, мимо `busy`: опрос мог начаться до команды.
+                let sp = soloist.now().await.filter(|s| !s.status.is_empty());
+                let mut seen = cache.seen.lock().unwrap();
+                if seen.err.is_none() {
+                    seen.sp = sp;
+                    seen.at = Some(Instant::now());
+                }
+            }
+        }
+    });
+    tx
 }
 
 impl Plan {
@@ -445,10 +544,13 @@ pub struct SpotifyPlugin {
 
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
+        let cache = Arc::new(Cache::default());
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             talk: Arc::new(Talk::default()),
             flags: Arc::new(Mutex::new(Flags::default())),
+            cache: cache.clone(),
+            queue: spawn_queue(cache),
             pause_on_talk: Arc::new(AtomicBool::new(true)),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.

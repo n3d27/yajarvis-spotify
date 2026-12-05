@@ -246,7 +246,7 @@ async fn transport_ops_reach_soloist() {
     // Фикстура стоит на 62.762 с.
     p.music("seek", json!({"delta": 10})).await;
     p.music("seek", json!({"abs": 5})).await;
-    assert_eq!(p.log(), ["prev", "next", "pause", "play", "repeat track", "repeat off", "ctl seek 72762", "ctl seek 5000"]);
+    assert_eq!(p.wait_log(8).await, ["prev", "next", "pause", "play", "repeat track", "repeat off", "ctl seek 72762", "ctl seek 5000"]);
     p.finish().await;
 }
 
@@ -287,7 +287,7 @@ async fn stop_pauses_and_goes_inactive_until_next_play() {
     assert_eq!(r["value"], true);
     assert_eq!(r["state"]["active"], false);
     assert_eq!(p.music("state", json!(null)).await["state"]["active"], false);
-    assert_eq!(p.log(), ["pause"]);
+    assert_eq!(p.wait_log(1).await, ["pause"]);
     p.music("resume", json!(null)).await;
     assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
     p.finish().await;
@@ -333,6 +333,7 @@ async fn user_pause_mid_talk_is_not_undone() {
     p.volume(0.18).await;
     assert_eq!(p.wait_log(1).await, ["pause"]);
     p.music("pause", json!(null)).await;
+    assert_eq!(p.wait_log(2).await, ["pause", "pause"]);
     p.volume(0.95).await;
     ms(400).await;
     assert_eq!(p.log(), ["pause", "pause"]);
@@ -414,4 +415,33 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"][6]["default"], true);
     assert_eq!(m["version"], "0.3.0");
     assert!(m["description"].as_str().unwrap().contains("8899"));
+}
+
+/// Soloist, который отвечает через `secs` секунд: и `ctl now`, и control.sh.
+fn slow(solo: &std::path::Path, secs: u32) {
+    let dir = solo.display();
+    std::fs::write(solo.join("bin/soloist"), format!("#!/bin/sh\nsleep {secs}\nshift 3\n[ \"$1\" = now ] && cat '{dir}/now.json'\n")).unwrap();
+    std::fs::write(solo.join("scripts/control.sh"), format!("sleep {secs}\necho \"$*\" >> '{dir}/log'\n")).unwrap();
+}
+
+/// Ядро убивает плагин без перезапуска, если тот хоть раз не ответил в срок
+/// (`state` — 3 с, транспорт — 10 с). Медленный Soloist не должен задерживать ответы.
+#[tokio::test(flavor = "current_thread")]
+async fn slow_soloist_never_delays_answers() {
+    let mut p = harness::start_with("slow", None, json!({"pause_on_talk": true})).await;
+    p.playing();
+    // Кэш прогрет, пока Soloist быстрый.
+    p.music("state", json!(null)).await;
+    slow(&p.solo, 6);
+    for (op, limit) in [("state", 300), ("snapshot", 300), ("pause", 300), ("resume", 300), ("next", 300), ("stop", 300)] {
+        let t = std::time::Instant::now();
+        let r = p.music(op, json!(null)).await;
+        assert!(t.elapsed().as_millis() < limit, "{op}: {} мс, {r}", t.elapsed().as_millis());
+        assert!(r.get("state").is_some() || r.get("value").is_some(), "{op}: {r}");
+    }
+    let t = std::time::Instant::now();
+    p.volume(0.18).await;
+    p.volume(0.95).await;
+    assert!(t.elapsed().as_millis() < 300);
+    p.finish().await;
 }
