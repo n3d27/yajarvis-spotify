@@ -4,6 +4,7 @@ use crate::keys::{self, Keys};
 use crate::login::{self, Login, OnChange};
 use crate::music::{self, Phrase, Req, View, Want};
 use crate::pick::Kind;
+use crate::relay;
 use crate::soloist::{Op, Reach, Soloist, SpotState};
 use crate::talk::{Mark, Talk, run_start};
 use crate::web;
@@ -142,6 +143,8 @@ struct Shared {
     queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
     /// Пауза на время разговора включена в настройках.
     pause_on_talk: Arc<AtomicBool>,
+    /// Звук Soloist идёт через плагин: `volume` приглушает его, как YouTube, без паузы.
+    relay: Option<relay::Volume>,
 }
 
 impl Shared {
@@ -415,8 +418,15 @@ impl Shared {
         out.map(Done::Value)
     }
 
-    /// RPC `volume`: ядро приглушает музыку на время разговора. Мы вместо этого ставим паузу.
+    /// RPC `volume`: ядро приглушает музыку на время разговора. Со звуком через плагин —
+    /// приглушаем, как YouTube; без него Soloist занимает динамик, и остаётся только пауза.
     fn volume(&self, params: &Value) {
+        if let Some(vol) = &self.relay {
+            if let Some(v) = params.get("v").and_then(Value::as_f64) {
+                vol.set(v as f32);
+            }
+            return;
+        }
         if !self.pause_on_talk.load(Ordering::Relaxed) {
             return;
         }
@@ -535,8 +545,19 @@ fn flag(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
     settings.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
+/// FIFO ретранслятора и команда вывода; переменные окружения — для тестов.
+fn relay_setup() -> (PathBuf, Vec<String>) {
+    let fifo = std::env::var("JARVIS_SPOTIFY_FIFO").unwrap_or_else(|_| relay::FIFO.into());
+    let aplay = match std::env::var("JARVIS_SPOTIFY_APLAY") {
+        Ok(cmd) => cmd.split_whitespace().map(String::from).collect(),
+        Err(_) => relay::aplay_command(),
+    };
+    (PathBuf::from(fifo), aplay)
+}
+
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
+    relay: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
     names: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -545,6 +566,14 @@ pub struct SpotifyPlugin {
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
         let cache = Arc::new(Cache::default());
+        let (fifo, aplay) = relay_setup();
+        let (relay_volume, relay_task) = if relay::available(&fifo) {
+            let v = relay::Volume::default();
+            eprintln!("spotify-плагин: звук Spotify через плагин — приглушение как у YouTube");
+            (Some(v.clone()), Some(relay::spawn(fifo, v, aplay)))
+        } else {
+            (None, None)
+        };
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             talk: Arc::new(Talk::default()),
@@ -552,6 +581,7 @@ impl SpotifyPlugin {
             cache: cache.clone(),
             queue: spawn_queue(cache),
             pause_on_talk: Arc::new(AtomicBool::new(true)),
+            relay: relay_volume,
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();
@@ -562,7 +592,7 @@ impl SpotifyPlugin {
             web::reset_tokens();
         });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None), names: Mutex::new(None) };
+        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None), names: Mutex::new(None) };
         p.apply(settings, true);
         p
     }
@@ -672,6 +702,9 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn stop(&self) {
+        if let Some(h) = &self.relay {
+            h.abort();
+        }
         if let Some(h) = self.server.lock().unwrap().take() {
             h.abort();
         }

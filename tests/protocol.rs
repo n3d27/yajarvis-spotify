@@ -78,6 +78,10 @@ mod harness {
 
     /// `extra` дополняет настройки.
     pub async fn start_with(tag: &str, soloist_dir: Option<&str>, extra: Value) -> Plug {
+        start_env(tag, soloist_dir, extra, &[]).await
+    }
+
+    pub async fn start_env(tag: &str, soloist_dir: Option<&str>, extra: Value, env: &[(&str, String)]) -> Plug {
         let root = std::env::temp_dir().join(format!("spotify-plugin-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let data = root.join("plugins/spotify/data");
@@ -87,6 +91,7 @@ mod harness {
         let sdir = soloist_dir.map(str::to_string).unwrap_or_else(|| solo.display().to_string());
         let mut child = Command::new(env!("CARGO_BIN_EXE_spotify-plugin"))
             .current_dir(&data)
+            .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -444,4 +449,40 @@ async fn slow_soloist_never_delays_answers() {
     p.volume(0.95).await;
     assert!(t.elapsed().as_millis() < 300);
     p.finish().await;
+}
+
+/// Звук Soloist через плагин: `volume` ядра приглушает звук, как у YouTube, и паузы нет.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_mode_ducks_instead_of_pausing() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("spotify-relay-proto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("in.pcm");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let out = dir.join("out.pcm");
+    let script = dir.join("aplay.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ncat >> '{}'\n", out.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("JARVIS_SPOTIFY_FIFO", fifo.display().to_string()), ("JARVIS_SPOTIFY_APLAY", script.display().to_string())];
+    let mut p = harness::start_env("relay", None, json!({"pause_on_talk": true}), &env).await;
+    p.playing();
+    p.volume(0.18).await;
+    let f2 = fifo.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&f2).unwrap();
+        f.write_all(&[0x10, 0x27, 0x10, 0x27]).unwrap(); // 10000, 10000
+    })
+    .await
+    .unwrap();
+    let t = std::time::Instant::now();
+    while std::fs::read(&out).unwrap_or_default().len() < 4 && t.elapsed().as_secs() < 5 {
+        ms(30).await;
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), [0x08, 0x07, 0x08, 0x07]); // 1800 = 10000 * 0.18
+    ms(300).await;
+    assert!(p.log().is_empty(), "паузы быть не должно: {:?}", p.log());
+    p.finish().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
