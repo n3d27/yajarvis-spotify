@@ -193,6 +193,16 @@ const LIKED_WORDS: &[&str] = &[
 ];
 const LIKED_KEYS: &[&str] = &["любим", "лайк", "понравивш"];
 const SHUFFLE_MARKERS: &[&str] = &["в случайном порядке", "вперемешку"];
+const PLAY_VERBS: &[&str] = &["включи", "включай", "поставь", "запусти", "сыграй", "вруби"];
+
+/// Фраза без слов о перемешивании.
+fn strip_shuffle(text: &str) -> String {
+    let mut t = format!(" {text} ");
+    for m in SHUFFLE_MARKERS {
+        t = t.replace(&format!(" {m} "), " ");
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 fn plain(text: &str) -> String {
     let s: String = text
@@ -237,12 +247,20 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     let mut words: Vec<&str> = text.split_whitespace().collect();
     let at = words.windows(2).position(|w| PREPS.contains(&w[0]) && NAMES.contains(&w[1]))?;
     words.drain(at..at + 2);
+    // «сделай громкость шесть и включи …»: просьба — после последнего глагола запуска.
+    if let Some(i) = words.iter().rposition(|w| PLAY_VERBS.contains(w)) {
+        words.drain(..=i);
+    }
     while words.first().is_some_and(|w| VERBS.contains(w)) {
         words.remove(0);
     }
     let rest = words.join(" ");
     if rest.is_empty() {
         return None;
+    }
+    let bare = strip_shuffle(&rest);
+    if bare.is_empty() {
+        return Some(Phrase::Shuffle(true));
     }
     let want = match want_of(&rest) {
         Want::Find(_) => match rest.strip_prefix("плейлист ") {
@@ -251,7 +269,7 @@ pub fn phrase(text: &str) -> Option<Phrase> {
         },
         w => w,
     };
-    let query = if matches!(want, Want::Find(_)) { rest } else { String::new() };
+    let query = if matches!(want, Want::Find(_)) { bare } else { String::new() };
     Some(Phrase::Play { want, query })
 }
 
@@ -416,6 +434,23 @@ mod tests {
         assert_eq!(want_of("любимые песни кино"), Want::Find(Kind::Any));
         assert_eq!(want_of("мои песни"), Want::Find(Kind::Any));
         assert_eq!(want_of(""), Want::Find(Kind::Any));
+    }
+
+    #[test]
+    fn phrase_only_shuffle_word_turns_shuffle_on() {
+        assert_eq!(phrase("вперемешку с spotify"), Some(Phrase::Shuffle(true)));
+        assert_eq!(phrase("включи в спотифай в случайном порядке"), Some(Phrase::Shuffle(true)));
+    }
+
+    #[test]
+    fn phrase_takes_the_request_after_the_last_play_verb() {
+        assert_eq!(phrase("сделай громкость шесть и включи мое любимое в спотифай"), play(Want::Liked, ""));
+        assert_eq!(phrase("стоп и поставь кино в спотифай"), play(Want::Find(Kind::Any), "кино"));
+    }
+
+    #[test]
+    fn phrase_search_drops_shuffle_words() {
+        assert_eq!(phrase("включи кино вперемешку в спотифай"), play(Want::Find(Kind::Any), "кино"));
     }
 
     #[test]
