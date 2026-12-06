@@ -473,7 +473,7 @@ impl Response {
     pub fn to_bytes(&self) -> Vec<u8> {
         let body = if self.status == 204 { "" } else { &self.body };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
             self.status,
             reason(self.status),
             body.len(),
@@ -1131,5 +1131,7 @@ mod tests {
         assert!(t.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(t.contains("Cache-Control: no-store\r\n"));
         assert!(t.contains("Content-Security-Policy: default-src 'none'"));
+        // С no-referrer браузер шлёт форму с `Origin: null`, и проверка источника её отвергает.
+        assert!(t.contains("Referrer-Policy: same-origin\r\n"), "{t}");
     }
 }

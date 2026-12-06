@@ -418,7 +418,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"][4]["default"], "/data/opt/soloist");
     assert_eq!(m["settings"][5]["default"], true);
     assert_eq!(m["settings"][6]["default"], true);
-    assert_eq!(m["version"], "0.3.0");
+    assert_eq!(m["version"], "0.3.1");
     assert!(m["description"].as_str().unwrap().contains("8899"));
 }
 
