@@ -121,10 +121,12 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
             "cur": {"Title": what}, "pos": 0.0, "status": format!("Включаю {what}")});
     }
     let idle = json!({"playing": false, "active": false, "paused": false, "repeat": false, "cur": null, "pos": 0.0, "status": ""});
-    if v.stopped {
-        return idle;
-    }
     match sp {
+        // Остановленный Spotify остаётся источником на паузе: ядро опрашивает только активный
+        // источник и иначе не заметит, что Soloist снова заиграл.
+        Some(sp) if v.stopped => json!({"playing": false, "active": true, "paused": true, "repeat": sp.repeat == "track",
+            "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": format!("На паузе {}", label(sp))}),
+        None if v.stopped => idle,
         Some(sp) => {
             let playing = sp.status == "playing" || v.held;
             let paused = !playing && sp.status == "paused";
@@ -139,7 +141,7 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
 
 pub fn snapshot(sp: Option<&SpotState>, v: &View, can_like: bool) -> Value {
     let r = remote(sp, v);
-    let sp = sp.filter(|_| !v.stopped && v.starting.is_none());
+    let sp = sp.filter(|_| v.starting.is_none());
     json!({
         "source": SOURCE_ID,
         "source_name": SOURCE_NAME,
@@ -384,9 +386,13 @@ mod tests {
     }
 
     #[test]
-    fn stopped_is_inactive_and_starting_is_playing() {
-        let r = remote(Some(&sp("paused")), &View { stopped: true, ..Default::default() });
-        assert_eq!((r["active"].clone(), r["playing"].clone()), (json!(false), json!(false)));
+    fn stopped_is_paused_but_active_and_starting_is_playing() {
+        // Ядро опрашивает только активный источник: «неактивен» после stop — и оно не заметит,
+        // что Soloist снова заиграл (позвали Алису, а музыку включили с телефона).
+        let r = remote(Some(&sp("playing")), &View { stopped: true, ..Default::default() });
+        assert_eq!((r["active"].clone(), r["playing"].clone(), r["paused"].clone()), (json!(true), json!(false), json!(true)));
+        assert!(r["status"].as_str().unwrap().starts_with("На паузе"), "{r}");
+        assert!(!r["cur"].is_null(), "{r}");
         let r = remote(None, &View::default());
         assert_eq!(r["active"], false);
         let r = remote(None, &View { stopped: true, starting: Some("«Кино»".into()), ..Default::default() });

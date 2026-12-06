@@ -290,8 +290,9 @@ async fn stop_pauses_and_goes_inactive_until_next_play() {
     p.playing();
     let r = p.music("stop", json!(null)).await;
     assert_eq!(r["value"], true);
-    assert_eq!(r["state"]["active"], false);
-    assert_eq!(p.music("state", json!(null)).await["state"]["active"], false);
+    assert_eq!((r["state"]["active"].clone(), r["state"]["playing"].clone()), (json!(true), json!(false)));
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((st["active"].clone(), st["paused"].clone()), (json!(true), json!(true)), "{st}");
     assert_eq!(p.wait_log(1).await, ["pause"]);
     p.music("resume", json!(null)).await;
     assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
@@ -311,7 +312,7 @@ async fn stopped_spotify_is_active_again_when_soloist_plays() {
     let mut s = json!(null);
     while t.elapsed().as_secs() < 8 {
         s = p.music("state", json!(null)).await["state"].clone();
-        if s["active"] == true {
+        if s["playing"] == true {
             break;
         }
         ms(200).await;
@@ -440,8 +441,12 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"][0]["type"], "bool");
     assert_eq!(m["settings"][0]["default"], true);
     assert_eq!(m["version"], "0.3.1");
+    // Панель выводит описание простым текстом, а подпись переключателя — жирной отдельной строкой:
+    // адрес страницы живёт в подписи.
+    let label = m["settings"][0]["label"].as_str().unwrap();
+    assert!(label.contains("http://<ip колонки>:8899"), "{label}");
     let d = m["description"].as_str().unwrap();
-    assert!(d.contains("8899"), "{d}");
+    assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());
 }
 
