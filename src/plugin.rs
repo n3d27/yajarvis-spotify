@@ -2,7 +2,7 @@
 
 use crate::keys::{self, Keys};
 use crate::login::{self, Login, OnChange};
-use crate::music::{self, Phrase, Req, View, Want};
+use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
 use crate::relay;
 use crate::soloist::{Op, Reach, Soloist, SpotState};
@@ -30,6 +30,10 @@ const FRESH_FOR: Duration = Duration::from_millis(800);
 /// Кэш старше этого перед командой обновляем, подождав не дольше `STATE_BUDGET`.
 const STALE_AFTER: Duration = Duration::from_secs(5);
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
+/// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
+/// Ядро спрашивает `state` активного источника раз в секунду; дольше тишины — оно не следит за нами.
+const CORE_FOLLOWS_FOR: Duration = Duration::from_secs(4);
+const STOP_GRACE: Duration = Duration::from_secs(3);
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
@@ -108,8 +112,9 @@ struct Starting {
 /// Что плагин помнит о себе сверх Soloist.
 #[derive(Default)]
 struct Flags {
-    /// Ядро остановило источник; сбрасывается любым запуском.
-    stopped: bool,
+    /// Когда ядро остановило источник. Сбрасывается любым запуском, а также если Soloist
+    /// снова заиграл в обход Джарвиса (мост Алисы, телефон).
+    stopped: Option<Instant>,
     starting: Option<Starting>,
 }
 
@@ -145,8 +150,8 @@ struct Shared {
     cache: Arc<Cache>,
     /// Команды Soloist по очереди, в фоне: ответ ядру не ждёт их.
     queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
-    /// Пауза на время разговора включена в настройках.
-    pause_on_talk: Arc<AtomicBool>,
+    /// Когда ядро последний раз спрашивало `state`: так оно следит за активным источником.
+    polled: Arc<Mutex<Option<Instant>>>,
     /// Звук Soloist идёт через плагин: `volume` приглушает его, как YouTube, без паузы.
     relay: Option<relay::Volume>,
 }
@@ -185,7 +190,7 @@ impl Shared {
         }
         {
             let mut f = self.flags.lock().unwrap();
-            f.stopped = false;
+            f.stopped = None;
             f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
         }
         if self.talk.defer_start(plan.ops.clone(), plan.shuffle) {
@@ -305,9 +310,13 @@ impl Shared {
         if done {
             f.starting = None;
         }
+        // Наша пауза уже дошла до Soloist; если он играет — его включил кто-то другой.
+        if f.stopped.is_some_and(|at| at.elapsed() >= STOP_GRACE) && sp.is_some_and(|sp| sp.status == "playing") {
+            f.stopped = None;
+        }
         View {
             held: self.talk.holds(),
-            stopped: f.stopped,
+            stopped: f.stopped.is_some(),
             starting: f.starting.as_ref().map(|s| format!("«{}»", s.label)),
         }
     }
@@ -337,6 +346,7 @@ impl Shared {
     async fn op(&self, req: Req) -> Result<Done, String> {
         let out: Result<Value, String> = match req {
             Req::State => {
+                *self.polled.lock().unwrap() = Some(Instant::now());
                 // Первый опрос после запуска подождём: иначе ядро решит, что ничего не играет.
                 if self.cache.seen.lock().unwrap().at.is_none() {
                     self.seen_fresh().await;
@@ -386,7 +396,7 @@ impl Shared {
                 self.transport(Op::Pause).await.map(|()| json!(true))
             }
             Req::Resume => {
-                self.flags.lock().unwrap().stopped = false;
+                self.flags.lock().unwrap().stopped = None;
                 if self.talk.defer_start(vec![Op::Resume], None) {
                     Ok(json!(true))
                 } else {
@@ -397,7 +407,7 @@ impl Shared {
                 self.talk.user_paused();
                 {
                     let mut f = self.flags.lock().unwrap();
-                    f.stopped = true;
+                    f.stopped = Some(Instant::now());
                     f.starting = None;
                 }
                 // Источник уже сменился: молчащий Soloist — не ошибка.
@@ -436,6 +446,7 @@ impl Shared {
 
     /// RPC `volume`: ядро приглушает музыку на время разговора. Со звуком через плагин —
     /// приглушаем, как YouTube; без него Soloist занимает динамик, и остаётся только пауза.
+    /// Громкость Soloist не трогаем: volsync.sh на колонке связывает её с громкостью Алисы.
     fn volume(&self, params: &Value) {
         if let Some(vol) = &self.relay {
             if let Some(v) = params.get("v").and_then(Value::as_f64) {
@@ -443,20 +454,75 @@ impl Shared {
             }
             return;
         }
-        if !self.pause_on_talk.load(Ordering::Relaxed) {
-            return;
-        }
         let Some(talking) = music::ducks(params) else { return };
         let mark = if talking { Mark::Start } else { Mark::End };
         self.talk.handle(mark, self.ctx.soloist.clone());
     }
 
+    /// Следит ли ядро за Spotify сейчас.
+    fn core_follows(&self) -> bool {
+        self.polled.lock().unwrap().is_some_and(|at| at.elapsed() < CORE_FOLLOWS_FOR)
+    }
+
+    /// «Лайк», «дальше», «что играет»… когда Soloist играет, а ядро об этом не знает
+    /// (Spotify включили мостом Алисы или с телефона). Ответ несёт `state`: ядро снова следит за Spotify.
+    async fn control(&self, c: Control) -> Option<Value> {
+        if self.core_follows() {
+            return None;
+        }
+        let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
+        let wanted = if c == Control::Resume { "paused" } else { "playing" };
+        if sp.status != wanted {
+            return None;
+        }
+        let state = music::remote(Some(&sp), &self.view(Some(&sp)));
+        if state["active"] != true {
+            return None;
+        }
+        let soloist = self.ctx.soloist.clone();
+        let answer = match c {
+            Control::Like(_) if !self.ctx.keys.has_user() => NO_KEYS.to_string(),
+            Control::Like(on) => {
+                let me = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = me.like(on, "").await {
+                        eprintln!("spotify-плагин: лайк: {e}");
+                    }
+                });
+                if on { "Добавил в любимые." } else { "Убрал из любимых." }.to_string()
+            }
+            Control::What => state["status"].as_str().unwrap_or("").to_string(),
+            Control::Pause => {
+                self.talk.user_paused();
+                let _ = self.queue.send((soloist, Op::Pause));
+                "Пауза.".into()
+            }
+            Control::Resume => {
+                let _ = self.queue.send((soloist, Op::Resume));
+                "Продолжаю.".into()
+            }
+            Control::Next => {
+                let _ = self.queue.send((soloist, Op::Next));
+                "Переключаю.".into()
+            }
+            Control::Prev => {
+                let _ = self.queue.send((soloist, Op::Prev));
+                "Назад.".into()
+            }
+        };
+        Some(json!({"handled": true, "answer": answer, "state": state}))
+    }
+
     /// Свои быстрые фразы: отвечают сразу, работа идёт в фоне. `None` — не наша фраза.
     async fn command(&self, text: &str) -> Option<Value> {
-        match music::phrase(&normalize(text))? {
+        let text = normalize(text);
+        if let Some(c) = music::control(&text) {
+            return self.control(c).await;
+        }
+        match music::phrase(&text)? {
             Phrase::Shuffle(on) => {
                 // Только пока играет Spotify: иначе «перемешай» не наше.
-                if self.flags.lock().unwrap().stopped {
+                if self.flags.lock().unwrap().stopped.is_some() {
                     return None;
                 }
                 let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
@@ -484,7 +550,7 @@ impl Shared {
                 };
                 {
                     let mut f = self.flags.lock().unwrap();
-                    f.stopped = false;
+                    f.stopped = None;
                     f.starting = Some(Starting { label, uri: String::new(), at: Instant::now(), patience: STARTING_FOR });
                 }
                 let state = music::remote(None, &self.view(None));
@@ -596,8 +662,8 @@ impl SpotifyPlugin {
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             queue: spawn_queue(cache),
-            pause_on_talk: Arc::new(AtomicBool::new(true)),
             relay: relay_volume,
+            polled: Arc::new(Mutex::new(None)),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();
@@ -628,7 +694,6 @@ impl SpotifyPlugin {
                 web::reset_tokens();
             }
             st.ctx = ctx.clone();
-            st.pause_on_talk.store(flag(settings, "pause_on_talk", true), Ordering::Relaxed);
             ctx
         };
         self.apply_login_page(flag(settings, "login_page", true));

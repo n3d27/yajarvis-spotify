@@ -177,10 +177,6 @@ const NAMES: &[&str] = &[
 const VERBS: &[&str] = &[
     "включи", "включай", "поставь", "запусти", "сыграй", "играй", "вруби", "давай", "найди", "мне", "пожалуйста",
 ];
-const LIKED: &[&str] = &[
-    "мое любимое", "любимое", "мои лайки", "лайки", "любимые треки", "мои любимые треки", "мои любимые",
-    "понравившиеся", "мои понравившиеся", "понравившиеся треки",
-];
 const WAVE: &[&str] = &["моя волна", "мою волну", "волну", "рекомендации", "мои рекомендации"];
 const SHUFFLE_ON: &[&str] = &[
     "перемешай", "перемешай треки", "перемешай музыку", "включи перемешивание", "включи вперемешку", "вперемешку",
@@ -234,6 +230,38 @@ pub fn want_of(query: &str) -> Want {
         return Want::Wave;
     }
     Want::Find(Kind::Any)
+}
+
+/// Управление тем, что играет: ловим сами, только когда ядро потеряло Spotify из виду.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Like(bool),
+    What,
+    Pause,
+    Resume,
+    Next,
+    Prev,
+}
+
+const CONTROLS: &[(&[&str], Control)] = &[
+    (&["лайк", "поставь лайк", "лайкни", "нравится", "добавь в любимые", "мне нравится"], Control::Like(true)),
+    (&["дизлайк", "убери лайк", "убери из любимых", "удали из любимых", "не нравится"], Control::Like(false)),
+    (
+        &["что играет", "что сейчас играет", "что за песня", "какая песня", "что это за песня", "что за трек", "какой трек"],
+        Control::What,
+    ),
+    (&["пауза", "поставь на паузу", "стоп", "останови", "останови музыку", "выключи музыку"], Control::Pause),
+    (&["продолжи", "продолжай", "играй дальше", "сними с паузы"], Control::Resume),
+    (
+        &["дальше", "следующий", "следующая", "следующее", "следующий трек", "следующую", "пропусти", "переключи"],
+        Control::Next,
+    ),
+    (&["назад", "предыдущий", "предыдущая", "предыдущий трек", "верни назад"], Control::Prev),
+];
+
+/// Фраза управления целиком (нормализованная). `None` — не она.
+pub fn control(text: &str) -> Option<Control> {
+    CONTROLS.iter().find(|(words, _)| words.contains(&text)).map(|(_, c)| *c)
 }
 
 /// Разбор нормализованной фразы (нижний регистр, ё→е, без знаков). `None` — не наша.
@@ -456,6 +484,27 @@ mod tests {
     #[test]
     fn phrase_liked_in_free_words() {
         assert_eq!(phrase("включи мое любимое мои любимые песни в spotify"), play(Want::Liked, ""));
+    }
+
+    #[test]
+    fn control_phrases() {
+        assert_eq!(control("лайк"), Some(Control::Like(true)));
+        assert_eq!(control("поставь лайк"), Some(Control::Like(true)));
+        assert_eq!(control("добавь в любимые"), Some(Control::Like(true)));
+        assert_eq!(control("убери лайк"), Some(Control::Like(false)));
+        assert_eq!(control("дизлайк"), Some(Control::Like(false)));
+        assert_eq!(control("что играет"), Some(Control::What));
+        assert_eq!(control("что сейчас играет"), Some(Control::What));
+        assert_eq!(control("что за песня"), Some(Control::What));
+        assert_eq!(control("пауза"), Some(Control::Pause));
+        assert_eq!(control("стоп"), Some(Control::Pause));
+        assert_eq!(control("продолжи"), Some(Control::Resume));
+        assert_eq!(control("дальше"), Some(Control::Next));
+        assert_eq!(control("следующий трек"), Some(Control::Next));
+        assert_eq!(control("назад"), Some(Control::Prev));
+        assert_eq!(control("предыдущая"), Some(Control::Prev));
+        assert_eq!(control("что такое лайк"), None);
+        assert_eq!(control("включи кино"), None);
     }
 
     #[test]

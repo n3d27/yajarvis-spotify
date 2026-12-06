@@ -584,7 +584,7 @@ pub fn render(v: &View) -> String {
     o.push_str("</section>");
 
     o.push_str(&format!(
-        "<section><h2>3. Вставьте адрес</h2><p>После „Принять“ браузер откроет страницу, которая не загрузится — это нормально. Скопируйте адрес из строки браузера целиком и вставьте сюда.</p><form method=post action=\"/code\"><input type=hidden name=csrf value=\"{csrf}\"><label for=u>Адрес страницы</label><textarea id=u name=url rows=4 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea><button type=submit>Готово</button></form></section>"
+        "<section><h2>3. Вставьте адрес</h2><p>После „Принять“ браузер откроет страницу с ошибкой: она не загрузится или покажет сообщение прокси, например Bad Request. Это нормально. Скопируйте адрес из строки браузера целиком (он начинается с http://127.0.0.1:8888/callback) и вставьте сюда.</p><form method=post action=\"/code\"><input type=hidden name=csrf value=\"{csrf}\"><label for=u>Адрес страницы</label><textarea id=u name=url rows=4 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea><button type=submit>Готово</button></form></section>"
     ));
 
     if v.can_logout {
