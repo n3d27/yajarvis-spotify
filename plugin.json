@@ -1,7 +1,7 @@
 {
   "id": "spotify",
   "name": "Spotify",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Spotify как источник музыки Джарвиса рядом с YouTube: «включи Кино в спотифай», «пауза», «дальше», «лайк». Вход в Spotify и ключи — на странице плагина, адрес ниже.",
   "kind": "rust",
   "arch": "arm64",

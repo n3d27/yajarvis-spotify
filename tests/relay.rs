@@ -75,6 +75,17 @@ fn not_available_without_soloist_config() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// После перезагрузки плагин стартует раньше Soloist, а петлю ALSA загружает его start.sh.
+/// Ретранслятор включается по конфигу Soloist, а arecord ждёт появления петли сам.
+#[test]
+fn available_by_soloist_config_before_loopback_is_loaded() {
+    let dir = std::env::temp_dir().join(format!("relay-conf-ok-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(relay::SOLOIST_CONF), "pcm.jarvis_spotify { slave { pcm \"hw:Loopback,0,0\" } }").unwrap();
+    assert!(relay::available(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn relays_with_volume_and_survives_capture_restart() {
     let rig = setup("main");

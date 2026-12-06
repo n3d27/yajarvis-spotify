@@ -440,7 +440,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(keys, ["login_page"]);
     assert_eq!(m["settings"][0]["type"], "bool");
     assert_eq!(m["settings"][0]["default"], true);
-    assert_eq!(m["version"], "0.3.1");
+    assert_eq!(m["version"], "0.3.2");
     // Панель выводит описание простым текстом, а подпись переключателя — жирной отдельной строкой:
     // адрес страницы живёт в подписи.
     let label = m["settings"][0]["label"].as_str().unwrap();

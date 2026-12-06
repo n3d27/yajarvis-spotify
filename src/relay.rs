@@ -44,10 +44,11 @@ pub fn capture_command() -> Vec<String> {
     v
 }
 
-/// Включён ли ретранслятор на этой колонке: есть loopback, и Soloist настроен играть в него.
+/// Включён ли ретранслятор на этой колонке: Soloist настроен играть в loopback.
+/// Саму петлю загружает start.sh Soloist, иногда позже плагина (после перезагрузки):
+/// arecord до тех пор не открывается, и цикл в `spawn` пробует снова раз в секунду.
 pub fn available(soloist_dir: &Path) -> bool {
-    Path::new("/proc/asound/Loopback").exists()
-        && std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
+    std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
 }
 
 /// Целевая громкость, которую задаёт ядро через `volume`.
