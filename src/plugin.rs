@@ -29,6 +29,8 @@ const PLAY_BUDGET: Duration = Duration::from_secs(55);
 const FRESH_FOR: Duration = Duration::from_millis(800);
 /// Кэш старше этого перед командой обновляем, подождав не дольше `STATE_BUDGET`.
 const STALE_AFTER: Duration = Duration::from_secs(5);
+/// Сколько держать последнее состояние, пока Soloist отвечает пусто или молчит.
+const HOLD_LAST: Duration = Duration::from_secs(15);
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 /// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
 /// Ядро спрашивает `state` активного источника раз в секунду; дольше тишины — оно не следит за нами.
@@ -122,6 +124,8 @@ struct Flags {
 #[derive(Clone, Default)]
 struct Seen {
     sp: Option<SpotState>,
+    /// Когда Soloist последний раз ответил по-настоящему (для `HOLD_LAST`).
+    good: Option<Instant>,
     /// Soloist не отвечает или вышел из Spotify: готовая фраза.
     err: Option<String>,
     at: Option<Instant>,
@@ -154,6 +158,8 @@ struct Shared {
     polled: Arc<Mutex<Option<Instant>>>,
     /// Разговор по `volume` ядра, когда звук идёт мимо плагина (пауза вместо приглушения).
     ducking: Arc<Mutex<music::Ducking>>,
+    /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
+    reported_active: Arc<AtomicBool>,
     /// Звук Soloist идёт через плагин: `volume` приглушает его, как YouTube, без паузы.
     relay: Option<relay::Volume>,
 }
@@ -228,11 +234,27 @@ impl Shared {
         }
         let c = &self.ctx;
         let reach = c.soloist.reach().await;
-        let seen = match reach {
-            Reach::Up(sp) => Seen { sp: sp.filter(|s| !s.status.is_empty()), err: None, at: Some(Instant::now()) },
-            other => Seen { sp: None, err: c.unreachable_reply(&other), at: Some(Instant::now()) },
+        let logged_out = matches!(reach, Reach::LoggedOut);
+        let now = Instant::now();
+        let mut seen = match reach {
+            Reach::Up(sp) => Seen { sp: sp.filter(|s| !s.status.is_empty()), err: None, at: Some(now), good: None },
+            other => Seen { sp: None, err: c.unreachable_reply(&other), at: Some(now), good: None },
         };
-        *self.cache.seen.lock().unwrap() = seen;
+        let mut cached = self.cache.seen.lock().unwrap();
+        if seen.sp.is_some() {
+            seen.good = Some(now);
+        } else if let (Some(last), Some(good)) = (cached.sp.clone(), cached.good)
+            && good.elapsed() < HOLD_LAST
+            && !logged_out
+        {
+            // Пустой ответ или молчание Soloist сразу после команды — не остановка: ядро 0.10.39
+            // снимает источник по первому `active:false` и обратно его не подхватывает.
+            seen.sp = Some(last);
+            seen.err = None;
+            seen.good = Some(good);
+        }
+        *cached = seen;
+        drop(cached);
         self.cache.busy.store(false, Ordering::Release);
     }
 
@@ -330,6 +352,21 @@ impl Shared {
 
     /// RPC `music`: `{value, state}` или `{error, state}`. Всегда укладывается в срок ядра.
     async fn music(&self, params: &Value) -> Value {
+        let op = params.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        if !matches!(op.as_str(), "state" | "snapshot") {
+            eprintln!("spotify-плагин: ядро: {op}");
+        }
+        let out = self.music_inner(params).await;
+        // Ядро снимает Spotify с активных, как только увидит active:false: запишем, когда это было.
+        if let Some(active) = out.get("state").and_then(|s| s.get("active")).and_then(Value::as_bool)
+            && self.reported_active.swap(active, Ordering::AcqRel) != active
+        {
+            eprintln!("spotify-плагин: ядру: {} (на «{op}»)", if active { "Spotify активен" } else { "Spotify не активен" });
+        }
+        out
+    }
+
+    async fn music_inner(&self, params: &Value) -> Value {
         let req = music::parse(params);
         let budget = match &req {
             Req::State | Req::Snapshot => STATE_BUDGET,
@@ -450,6 +487,9 @@ impl Shared {
     /// приглушаем, как YouTube; без него Soloist занимает динамик, и остаётся только пауза.
     /// Громкость Soloist не трогаем: volsync.sh на колонке связывает её с громкостью Алисы.
     fn volume(&self, params: &Value) {
+        if let Some(v) = params.get("v") {
+            eprintln!("spotify-плагин: громкость от ядра {v}");
+        }
         if let Some(vol) = &self.relay {
             if let Some(v) = params.get("v").and_then(Value::as_f64) {
                 vol.set(v as f32);
@@ -667,6 +707,7 @@ impl SpotifyPlugin {
             relay: relay_volume,
             polled: Arc::new(Mutex::new(None)),
             ducking: Arc::new(Mutex::new(music::Ducking::default())),
+            reported_active: Arc::new(AtomicBool::new(false)),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();

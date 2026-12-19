@@ -348,6 +348,24 @@ async fn talk_pauses_and_resumes_but_stays_playing_for_core() {
     p.finish().await;
 }
 
+/// Сразу после запуска трека Soloist бывает занят и на `now` отвечает пусто. Ядро 0.10.39 снимает
+/// источник с активных по первому же `active:false` и обратно уже не подхватывает, поэтому
+/// короткий сбой опроса — не остановка: плагин держит последнее известное состояние.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_glitch_right_after_play_keeps_spotify_active() {
+    let mut p = harness::start("glitch", None).await;
+    p.playing();
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
+    std::fs::write(p.solo.join("now.json"), "{}").unwrap();
+    ms(1200).await;
+    for _ in 0..3 {
+        let st = p.music("state", json!(null)).await["state"].clone();
+        assert_eq!((st["active"].clone(), st["playing"].clone()), (json!(true), json!(true)), "{st}");
+        ms(400).await;
+    }
+    p.finish().await;
+}
+
 /// Ядро 0.10.39 без петли ALSA: музыка при ползунке 50% идёт с громкостью 0.475 — это не разговор.
 #[tokio::test(flavor = "current_thread")]
 async fn quiet_music_level_of_new_core_is_not_talk() {
