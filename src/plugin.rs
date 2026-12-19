@@ -425,6 +425,11 @@ impl Shared {
                     Err(e) => Err(e),
                 }
             }
+            // Голосовое «следующий» ядро шлёт как `related`: пока Spotify играет — следующий трек.
+            Req::Related if self.seen_fresh().await.sp.is_some_and(|s| matches!(s.status.as_str(), "playing" | "paused")) => {
+                // Ядро делает из ответа на `related` фразу «Включил «…».»; готовая фраза идёт как есть.
+                self.transport(Op::Next).await.map(|()| json!("Включил следующий трек."))
+            }
             Req::Related => self.play(Want::Wave, "").await.map(Plan::track),
             Req::Enqueue { query } => match self.plan(Want::Find(Kind::Track), &query).await {
                 Ok(p) => self.transport(Op::Queue(p.uri.clone())).await.map(|()| p.track()),
@@ -627,9 +632,11 @@ fn spawn_queue(cache: Arc<Cache>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Sol
                 // Свежее состояние после серии команд, мимо `busy`: опрос мог начаться до команды.
                 let sp = soloist.now().await.filter(|s| !s.status.is_empty());
                 let mut seen = cache.seen.lock().unwrap();
-                if seen.err.is_none() {
+                // Пустой ответ сразу после команды — не остановка (см. `HOLD_LAST`): им не затираем.
+                if seen.err.is_none() && sp.is_some() {
                     seen.sp = sp;
                     seen.at = Some(Instant::now());
+                    seen.good = seen.at;
                 }
             }
         }

@@ -366,6 +366,38 @@ async fn soloist_glitch_right_after_play_keeps_spotify_active() {
     p.finish().await;
 }
 
+/// Кнопка «назад» в плеере: сразу после `prev` Soloist отвечает пусто. Очередь команд не должна
+/// затирать этим состояние, иначе ядро снимет Spotify с активных.
+#[tokio::test(flavor = "current_thread")]
+async fn empty_soloist_answer_after_prev_keeps_spotify_active() {
+    let mut p = harness::start("prevglitch", None).await;
+    p.playing();
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
+    std::fs::write(p.solo.join("now.json"), "{}").unwrap();
+    assert_eq!(p.music("prev", json!(null)).await["value"], true);
+    assert_eq!(p.wait_log(1).await, ["prev"]);
+    ms(600).await;
+    for _ in 0..3 {
+        let st = p.music("state", json!(null)).await["state"].clone();
+        assert_eq!(st["active"], true, "{st}");
+        ms(400).await;
+    }
+    p.finish().await;
+}
+
+/// Голосовое «следующий» ядро шлёт как `related`. Пока Spotify играет, это следующий трек
+/// в том же плейлисте, а не «Рекомендации».
+#[tokio::test(flavor = "current_thread")]
+async fn related_while_playing_is_next_track() {
+    let mut p = harness::start("relatednext", None).await;
+    p.playing();
+    assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
+    let r = p.music("related", json!({"expected": ""})).await;
+    assert_eq!(r["value"], "Включил следующий трек.", "{r}");
+    assert_eq!(p.wait_log(1).await, ["next"]);
+    p.finish().await;
+}
+
 /// Ядро 0.10.39 без петли ALSA: музыка при ползунке 50% идёт с громкостью 0.475 — это не разговор.
 #[tokio::test(flavor = "current_thread")]
 async fn quiet_music_level_of_new_core_is_not_talk() {
