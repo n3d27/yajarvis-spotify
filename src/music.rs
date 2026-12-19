@@ -258,10 +258,18 @@ pub fn want_of(query: &str) -> Want {
     if words.iter().any(key) && words.iter().all(|w| key(w) || LIKED_WORDS.contains(w)) {
         return if shuffle { Want::LikedShuffle } else { Want::Liked };
     }
-    if !shuffle && WAVE.contains(&words.join(" ").as_str()) {
+    if !shuffle && (WAVE.contains(&words.join(" ").as_str()) || asks_recommendations(&words)) {
         return Want::Wave;
     }
     Want::Find(Kind::Any)
+}
+
+/// «…из моих рекомендаций», «по моей волне»: модель дописывает к просьбе настроение и глагол.
+/// Рекомендации Spotify по настроению не фильтруются, поэтому уточнения не нужны.
+fn asks_recommendations(words: &[&str]) -> bool {
+    let mine = |w: &str| w.starts_with("мо");
+    words.iter().any(|w| w.starts_with("рекомендац"))
+        || words.windows(2).any(|p| mine(p[0]) && p[1].starts_with("волн"))
 }
 
 /// Управление тем, что играет: ловим сами, только когда ядро потеряло Spotify из виду.
@@ -510,7 +518,19 @@ mod tests {
     }
 
     #[test]
+    fn want_of_finds_recommendations_in_long_model_queries() {
+        // Модель сама дописывает настроение и глагол: так было в логе 19.12.
+        assert_eq!(want_of("современная спокойная музыка из моих рекомендаций"), Want::Wave);
+        assert_eq!(want_of("включи что-нибудь интересное из моих рекомендаций"), Want::Wave);
+        assert_eq!(want_of("мои рекомендации"), Want::Wave);
+        assert_eq!(want_of("включи мою волну"), Want::Wave);
+        assert_eq!(want_of("что-нибудь по моей волне"), Want::Wave);
+    }
+
+    #[test]
     fn want_of_leaves_real_searches_alone() {
+        assert_eq!(want_of("волна"), Want::Find(Kind::Any));
+        assert_eq!(want_of("девятый вал волна"), Want::Find(Kind::Any));
         assert_eq!(want_of("кино"), Want::Find(Kind::Any));
         assert_eq!(want_of("песню моё любимое"), Want::Find(Kind::Any));
         assert_eq!(want_of("любимые песни кино"), Want::Find(Kind::Any));
