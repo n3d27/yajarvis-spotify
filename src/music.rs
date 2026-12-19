@@ -82,9 +82,39 @@ pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: Option<f64>) -> Option<
     Some((secs.max(0.0) * 1000.0) as u64)
 }
 
-/// `volume` от ядра: `Some(true)` — идёт разговор (приглушить), `Some(false)` — тишина.
-pub fn ducks(params: &Value) -> Option<bool> {
-    params.get("v").and_then(Value::as_f64).map(|v| v < 0.5)
+/// Разговор по `volume` ядра. Ядро 0.10.35+ шлёт музыку как 0.95 × ползунок «Громкость музыки»
+/// (по умолчанию 0.475), а на время разговора — в 4,5 раза тише и не выше 0.18. Порог по абсолютной
+/// громкости не годится: тихий ползунок приняли бы за разговор. Разговор — резкое падение от уровня
+/// музыки; без известного уровня — отметка старых ядер (0.18 и ниже).
+#[derive(Debug, Default)]
+pub struct Ducking {
+    music: Option<f64>,
+    talk: Option<f64>,
+}
+
+/// Разговор — громкость не выше этой доли от уровня музыки (у ядра 0.22, ползунок так резко не двигают).
+const TALK_SHARE: f64 = 0.25;
+/// Без известного уровня музыки: приглушение старых ядер.
+const OLD_TALK_MARK: f64 = 0.18;
+
+impl Ducking {
+    /// `Some(true)` — идёт разговор (приглушить), `Some(false)` — нет, `None` — в запросе нет громкости.
+    pub fn feed(&mut self, params: &Value) -> Option<bool> {
+        let v = params.get("v").and_then(Value::as_f64)?;
+        let talking = match (self.talk, self.music) {
+            // Конец разговора — громкость выросла вдвое и больше (у ядра в 4,5 раза).
+            (Some(t), _) => v <= t * 2.0,
+            (None, Some(m)) => v <= m * TALK_SHARE,
+            (None, None) => v <= OLD_TALK_MARK,
+        };
+        if talking {
+            self.talk = Some(v);
+        } else {
+            self.talk = None;
+            self.music = Some(v);
+        }
+        Some(talking)
+    }
 }
 
 /// Что плагин знает сверх Soloist.
@@ -346,10 +376,28 @@ mod tests {
     }
 
     #[test]
-    fn volume_below_half_is_talk() {
-        assert_eq!(ducks(&json!({"v":0.18})), Some(true));
-        assert_eq!(ducks(&json!({"v":0.95})), Some(false));
-        assert_eq!(ducks(&json!({})), None);
+    fn talk_is_a_sharp_drop_from_the_music_level() {
+        // Ядро 0.10.39: музыка = 0.95 × ползунок (по умолчанию 50%), разговор — ×0.22, не выше 0.18.
+        let mut d = Ducking::default();
+        assert_eq!(d.feed(&json!({"v":0.475})), Some(false));
+        assert_eq!(d.feed(&json!({"v":0.1045})), Some(true));
+        // Ползунок во время разговора: громкость приглушения меняется, разговор продолжается.
+        assert_eq!(d.feed(&json!({"v":0.15})), Some(true));
+        assert_eq!(d.feed(&json!({"v":0.66})), Some(false));
+        // Ползунок без разговора: 100% → 30% — это ещё не разговор.
+        assert_eq!(d.feed(&json!({"v":0.95})), Some(false));
+        assert_eq!(d.feed(&json!({"v":0.285})), Some(false));
+        assert_eq!(d.feed(&json!({})), None);
+    }
+
+    #[test]
+    fn talk_before_any_music_level_uses_the_old_core_mark() {
+        // Ядро до 0.10.35: музыка 0.95, разговор 0.18. Тихой музыки при первом сигнале не ждём.
+        let mut d = Ducking::default();
+        assert_eq!(d.feed(&json!({"v":0.18})), Some(true));
+        assert_eq!(d.feed(&json!({"v":0.95})), Some(false));
+        let mut d = Ducking::default();
+        assert_eq!(d.feed(&json!({"v":0.475})), Some(false));
     }
 
     #[test]

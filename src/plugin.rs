@@ -152,6 +152,8 @@ struct Shared {
     queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
     /// Когда ядро последний раз спрашивало `state`: так оно следит за активным источником.
     polled: Arc<Mutex<Option<Instant>>>,
+    /// Разговор по `volume` ядра, когда звук идёт мимо плагина (пауза вместо приглушения).
+    ducking: Arc<Mutex<music::Ducking>>,
     /// Звук Soloist идёт через плагин: `volume` приглушает его, как YouTube, без паузы.
     relay: Option<relay::Volume>,
 }
@@ -454,7 +456,7 @@ impl Shared {
             }
             return;
         }
-        let Some(talking) = music::ducks(params) else { return };
+        let Some(talking) = self.ducking.lock().unwrap().feed(params) else { return };
         let mark = if talking { Mark::Start } else { Mark::End };
         self.talk.handle(mark, self.ctx.soloist.clone());
     }
@@ -664,6 +666,7 @@ impl SpotifyPlugin {
             queue: spawn_queue(cache),
             relay: relay_volume,
             polled: Arc::new(Mutex::new(None)),
+            ducking: Arc::new(Mutex::new(music::Ducking::default())),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();

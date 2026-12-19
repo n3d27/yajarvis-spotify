@@ -170,8 +170,11 @@ async fn command_unknown_is_null_fast() {
     let t = std::time::Instant::now();
     assert_eq!(p.call("command", json!("какая погода")).await, json!(null));
     assert_eq!(p.call("command", json!("включи кино")).await, json!(null));
+    assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+    // «Лайк» спрашивает Soloist, играет ли он, но укладывается в срок ядра на `command` (2 с).
+    let t = std::time::Instant::now();
     assert_eq!(p.call("command", json!("лайк")).await, json!(null));
-    assert!(t.elapsed().as_millis() < 300);
+    assert!(t.elapsed().as_millis() < 1600, "{:?}", t.elapsed());
     p.finish().await;
 }
 
@@ -345,6 +348,21 @@ async fn talk_pauses_and_resumes_but_stays_playing_for_core() {
     p.finish().await;
 }
 
+/// Ядро 0.10.39 без петли ALSA: музыка при ползунке 50% идёт с громкостью 0.475 — это не разговор.
+#[tokio::test(flavor = "current_thread")]
+async fn quiet_music_level_of_new_core_is_not_talk() {
+    let mut p = harness::start_with("quietlevel", None, json!({})).await;
+    p.playing();
+    p.volume(0.475).await;
+    ms(300).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.volume(0.1045).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    p.volume(0.475).await;
+    assert_eq!(p.wait_log(2).await, ["pause", "play"]);
+    p.finish().await;
+}
+
 /// Переключателя больше нет: старое сохранённое `pause_on_talk: false` не отключает паузу без петли ALSA.
 #[tokio::test(flavor = "current_thread")]
 async fn old_pause_off_setting_is_ignored() {
@@ -440,7 +458,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(keys, ["login_page"]);
     assert_eq!(m["settings"][0]["type"], "bool");
     assert_eq!(m["settings"][0]["default"], true);
-    assert_eq!(m["version"], "0.3.2");
+    assert_eq!(m["version"], "0.3.3");
     // Панель выводит описание простым текстом, а подпись переключателя — жирной отдельной строкой:
     // адрес страницы живёт в подписи.
     let label = m["settings"][0]["label"].as_str().unwrap();
