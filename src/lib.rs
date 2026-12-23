@@ -3,7 +3,6 @@ pub mod library;
 pub mod login;
 pub mod music;
 pub mod pick;
-pub mod relay;
 pub mod setup;
 pub mod plugin;
 pub mod soloist;

@@ -1,11 +1,10 @@
-//! Музыкальный провайдер ядра (RPC `music` и `volume`), свои быстрые фразы и настройки плагина.
+//! Музыкальный провайдер ядра (RPC `music`), свои быстрые фразы и настройки плагина.
 
 use crate::keys::{self, Keys};
 use crate::library::{self, Api, LIKED_ID};
 use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
-use crate::relay;
 use crate::soloist::{Op, Reach, Soloist, SpotState};
 use crate::start::run_start;
 use crate::web;
@@ -48,13 +47,6 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
-/// Громкость не выше этой доли от уровня музыки — ядро приглушило её под разговор (у ядра 0.22).
-const DUCK_SHARE: f64 = 0.3;
-/// `pause` в первые мгновения приглушения ставит само ядро: услышало «Джарвис». Позже — просит человек.
-const DUCK_FRESH: Duration = Duration::from_millis(900);
-/// Столько ждём приглушения, если `pause` пришла раньше него; заодно музыка успевает стихнуть.
-const PAUSE_SETTLE: Duration = Duration::from_millis(250);
-const DUCKED_NOT_PAUSED: &str = "Spotify приглушён, пауза не нужна.";
 const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
@@ -136,15 +128,6 @@ struct Flags {
     starting: Option<Starting>,
     /// Последней была пауза (человека или ядра под разговор): смена трека должна включить музыку.
     paused: bool,
-    /// Уровень музыки от ядра без приглушения и последняя присланная громкость.
-    music_level: Option<f64>,
-    level: Option<f64>,
-    /// С какого момента музыка приглушена под разговор.
-    ducked: Option<Instant>,
-    /// Пауза принята, но ещё не отправлена Soloist: ждём, не приглушение ли это под разговор.
-    pausing: bool,
-    /// Оказалось приглушением: ядру надо один раз ответить отказом от паузы.
-    declined: bool,
 }
 
 /// Последний опрос Soloist: ядру отвечаем из него, не дожидаясь Soloist.
@@ -225,8 +208,8 @@ struct Shared {
     polled: Arc<Mutex<Option<Instant>>>,
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
     reported_active: Arc<AtomicBool>,
-    /// Звук Soloist идёт через плагин: `volume` ядра задаёт его громкость, как у YouTube.
-    relay: Option<relay::Volume>,
+    /// Пауза отправлена, но Soloist её ещё не выполнил и держит динамик.
+    releasing: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -264,7 +247,6 @@ impl Shared {
             let mut f = self.flags.lock().unwrap();
             f.stopped = None;
             f.paused = false;
-            f.pausing = false;
             f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
         }
         match run_start(c.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
@@ -359,12 +341,16 @@ impl Shared {
         }
         match &op {
             Op::Pause => {
+                if self.seen().sp.is_some_and(|sp| sp.status == "playing") {
+                    self.releasing.store(true, Ordering::Release);
+                }
                 self.assume("paused");
                 let mut f = self.flags.lock().unwrap();
                 f.paused = true;
                 f.starting = None;
             }
             Op::Resume | Op::Play(_) => {
+                self.releasing.store(false, Ordering::Release);
                 self.assume("playing");
                 self.flags.lock().unwrap().paused = false;
             }
@@ -374,64 +360,9 @@ impl Shared {
         Ok(())
     }
 
-    /// Пауза. Со звуком через плагин динамик не занят, и под разговор ядру хватает приглушения:
-    /// на такую `pause` отвечаем отказом, как встроенный YouTube, который ядро не останавливает.
-    /// Ядро сначала приглушает музыку, потом шлёт `pause`, но порядок бывает и обратным.
-    async fn pause(&self) -> Result<Done, String> {
-        let playing = self.seen_fresh().await.sp.is_some_and(|sp| sp.status == "playing");
-        let wait = {
-            let mut f = self.flags.lock().unwrap();
-            f.declined = false;
-            if self.relay.is_none() || !playing || f.starting.is_some() {
-                false
-            } else if f.ducked.is_some_and(|t| t.elapsed() < DUCK_FRESH) {
-                return Err(DUCKED_NOT_PAUSED.into());
-            } else {
-                f.pausing = f.ducked.is_none();
-                f.pausing
-            }
-        };
-        if !wait {
-            return self.transport(Op::Pause).await.map(|()| Done::Value(json!(true)));
-        }
-        if let Some(vol) = &self.relay {
-            vol.set(0.0);
-        }
-        let me = self.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(PAUSE_SETTLE).await;
-            if !std::mem::take(&mut me.flags.lock().unwrap().pausing) {
-                return;
-            }
-            if let Err(e) = me.transport(Op::Pause).await {
-                eprintln!("spotify-плагин: пауза: {e}");
-            }
-            // Громкость вернём, когда Soloist уже замолчал: включить музыку могут и мимо ядра.
-            tokio::time::sleep(STOP_GRACE).await;
-            me.restore_level();
-        });
-        Ok(Done::Value(json!(true)))
-    }
-
-    /// Ждавшая пауза больше не нужна: музыку включили или сменили.
-    fn cancel_pause(&self) {
-        if std::mem::take(&mut self.flags.lock().unwrap().pausing) {
-            self.restore_level();
-        }
-    }
-
-    /// Громкость, которую последней прислало ядро.
-    fn restore_level(&self) {
-        let level = self.flags.lock().unwrap().level;
-        if let Some(vol) = &self.relay {
-            vol.set(level.map_or(relay::NORMAL, |v| v as f32));
-        }
-    }
-
     /// Следующий или предыдущий трек. С паузы — ещё и включить: ядро 0.11 ставит паузу само, пока
     /// слушает «следующий», а после смены трека музыку уже не возвращает.
     async fn skip(&self, op: Op) -> Result<(), String> {
-        self.cancel_pause();
         let paused = self.flags.lock().unwrap().paused
             || self.seen_fresh().await.sp.is_some_and(|sp| sp.status == "paused");
         self.transport(op).await?;
@@ -528,7 +459,6 @@ impl Shared {
         }
         View {
             stopped: f.stopped.is_some(),
-            pausing: f.pausing,
             starting: f.starting.as_ref().map(|s| if s.label.is_empty() { "Spotify".into() } else { format!("«{}»", s.label) }),
         }
     }
@@ -537,8 +467,8 @@ impl Shared {
         let sp = self.seen().sp;
         let view = self.view(sp.as_ref());
         let mut state = music::remote(sp.as_ref(), &view);
-        if view.pausing {
-            // Ядро 0.11 на это поле переспрашивает, а не считает паузу состоявшейся.
+        if self.releasing.load(Ordering::Acquire) {
+            // Голос Джарвиса и Soloist не делят динамик: ядро переспросит и заговорит, когда он свободен.
             state["pcm_released"] = json!(false);
         }
         state
@@ -584,9 +514,6 @@ impl Shared {
                 // Первый опрос после запуска подождём: иначе ядро решит, что ничего не играет.
                 if self.cache.seen.lock().unwrap().at.is_none() {
                     self.seen_fresh().await;
-                }
-                if std::mem::take(&mut self.flags.lock().unwrap().declined) {
-                    return Err(DUCKED_NOT_PAUSED.into());
                 }
                 return Ok(Done::Raw(json!({"state": self.remote()})));
             }
@@ -660,9 +587,8 @@ impl Shared {
                 Ok(p) => self.transport(Op::Queue(p.uri.clone())).await.map(|()| p.track()),
                 Err(e) => Err(e),
             },
-            Req::Pause => return self.pause().await,
+            Req::Pause => self.transport(Op::Pause).await.map(|()| json!(true)),
             Req::Resume => {
-                self.cancel_pause();
                 self.flags.lock().unwrap().stopped = None;
                 self.transport(Op::Resume).await.map(|()| json!(true))
             }
@@ -670,7 +596,6 @@ impl Shared {
                 {
                     let mut f = self.flags.lock().unwrap();
                     f.stopped = Some(Instant::now());
-                    f.pausing = false;
                     f.starting = None;
                 }
                 // Источник уже сменился: молчащий Soloist — не ошибка.
@@ -693,29 +618,6 @@ impl Shared {
             Req::Unknown(_) => Err(UNKNOWN.into()),
         };
         out.map(Done::Value)
-    }
-
-    /// RPC `volume`: громкость музыки от ядра (ползунок «Громкость музыки»). Действует, когда звук
-    /// идёт через плагин. По резкому падению громкости узнаём, что начался разговор (см. `pause`).
-    /// Громкость Soloist не трогаем: volsync.sh на колонке связывает её с громкостью Алисы.
-    fn volume(&self, params: &Value) {
-        let Some(v) = params.get("v").and_then(Value::as_f64) else { return };
-        eprintln!("spotify-плагин: громкость от ядра {v}");
-        {
-            let mut f = self.flags.lock().unwrap();
-            f.level = Some(v);
-            if f.music_level.is_some_and(|m| v <= m * DUCK_SHARE) {
-                f.ducked.get_or_insert_with(Instant::now);
-                f.declined = std::mem::take(&mut f.pausing);
-            } else {
-                f.music_level = Some(v);
-                f.ducked = None;
-            }
-            if f.pausing {
-                return;
-            }
-        }
-        self.restore_level();
     }
 
     /// Следит ли ядро за Spotify сейчас.
@@ -834,10 +736,11 @@ enum Done {
 }
 
 /// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
-fn spawn_queue(cache: Arc<Cache>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
+fn spawn_queue(cache: Arc<Cache>, releasing: Arc<AtomicBool>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Arc<Soloist>, Op)>();
     tokio::spawn(async move {
         while let Some((soloist, op)) = rx.recv().await {
+            let pause = matches!(op, Op::Pause);
             if let Err(e) = soloist.cmd(op).await {
                 eprintln!("spotify-плагин: {e}");
             }
@@ -851,6 +754,9 @@ fn spawn_queue(cache: Arc<Cache>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Sol
                     seen.at = Some(Instant::now());
                     seen.good = seen.at;
                 }
+            }
+            if pause {
+                releasing.store(false, Ordering::Release);
             }
         }
     });
@@ -885,19 +791,8 @@ fn normalize(text: &str) -> String {
     n.strip_prefix("джарвис ").map(str::to_string).unwrap_or(n)
 }
 
-/// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
-fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
-    let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
-    let aplay = std::env::var("JARVIS_SPOTIFY_APLAY").map(split).unwrap_or_else(|_| relay::aplay_command());
-    match std::env::var("JARVIS_SPOTIFY_CAPTURE") {
-        Ok(cmd) => Some((split(cmd), aplay)),
-        Err(_) => relay::available(std::path::Path::new(&keys::soloist_dir(settings))).then(|| (relay::capture_command(), aplay)),
-    }
-}
-
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
-    relay: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -905,21 +800,14 @@ pub struct SpotifyPlugin {
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
         let cache = Arc::new(Cache::default());
-        let (relay_volume, relay_task) = match relay_setup(settings) {
-            Some((capture, aplay)) => {
-                let v = relay::Volume::default();
-                eprintln!("spotify-плагин: звук Spotify через плагин");
-                (Some(v.clone()), Some(relay::spawn(capture, v, aplay)))
-            }
-            None => (None, None),
-        };
+        let releasing = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
-            queue: spawn_queue(cache),
-            relay: relay_volume,
+            queue: spawn_queue(cache, releasing.clone()),
+            releasing,
             polled: Arc::new(Mutex::new(None)),
             reported_active: Arc::new(AtomicBool::new(false)),
         }));
@@ -932,7 +820,7 @@ impl SpotifyPlugin {
             web::reset_tokens();
         });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None) };
+        let p = SpotifyPlugin { state, login, server: Mutex::new(None) };
         p.apply(settings, true);
         p
     }
@@ -1029,10 +917,6 @@ impl Plugin for SpotifyPlugin {
                     Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
                 "music" => Ok(sh.music(&params).await),
-                "volume" => {
-                    sh.volume(&params);
-                    Ok(Value::Null)
-                }
                 "command" => {
                     let text = params.as_str().unwrap_or("");
                     let r = tokio::time::timeout(COMMAND_BUDGET, sh.command(text)).await.ok().flatten();
@@ -1052,9 +936,6 @@ impl Plugin for SpotifyPlugin {
     }
 
     fn stop(&self) {
-        if let Some(h) = &self.relay {
-            h.abort();
-        }
         if let Some(h) = self.server.lock().unwrap().take() {
             h.abort();
         }

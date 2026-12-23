@@ -347,6 +347,30 @@ async fn voice_pause_of_the_core_is_acknowledged_at_once() {
     p.finish().await;
 }
 
+/// Пока Soloist не выполнил паузу, динамик занят: ядро должно подождать с голосом Джарвиса.
+#[tokio::test(flavor = "current_thread")]
+async fn voice_waits_until_soloist_releases_the_speaker() {
+    let mut p = harness::start("pcmrelease", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    let dir = p.solo.display().to_string();
+    std::fs::write(p.solo.join("scripts/control.sh"), format!("sleep 0.4\necho \"$*\" >> '{dir}/log'\ncp '{dir}/paused.json' '{dir}/now.json'\n")).unwrap();
+    let st = p.music("pause", json!(null)).await["state"].clone();
+    assert_eq!((st["paused"].clone(), st["pcm_released"].clone()), (json!(true), json!(false)), "{st}");
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    let t = std::time::Instant::now();
+    loop {
+        let st = p.music("state", json!(null)).await["state"].clone();
+        if st["pcm_released"].is_null() {
+            assert_eq!(st["paused"], true, "{st}");
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 2, "{st}");
+        ms(30).await;
+    }
+    p.finish().await;
+}
+
 /// «Джарвис, следующий»: ядро поставило паузу под разговор, а после `next` само музыку не вернёт.
 #[tokio::test(flavor = "current_thread")]
 async fn next_and_prev_from_pause_start_playing() {
@@ -387,95 +411,6 @@ async fn volume_never_pauses_soloist() {
     }
     ms(300).await;
     assert!(p.log().is_empty(), "{:?}", p.log());
-    p.finish().await;
-}
-
-/// Файлы ретранслятора: с ними плагин считает, что звук Soloist идёт через него.
-fn relay_env(tag: &str) -> Vec<(&'static str, String)> {
-    let dir = std::env::temp_dir().join(format!("spotify-duck-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    vec![("JARVIS_SPOTIFY_CAPTURE", "sleep 30".into()), ("JARVIS_SPOTIFY_APLAY", "cat".into())]
-}
-
-/// Ядро услышало «Джарвис»: приглушило музыку и просит паузу. Динамик через плагин не занят,
-/// поэтому паузу отклоняем: музыка остаётся тихо играть, как YouTube.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_declines_voice_pause_after_duck() {
-    let mut p = harness::start_env("duckfirst", None, json!({}), &relay_env("a")).await;
-    p.playing();
-    p.music("state", json!(null)).await;
-    p.volume(0.475).await;
-    p.volume(0.1045).await;
-    let r = p.music("pause", json!(null)).await;
-    assert!(r["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
-    assert_eq!(r["state"]["playing"], true, "{r}");
-    ms(500).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
-    p.finish().await;
-}
-
-/// То же, но `pause` обогнала приглушение: пока неясно, просим подождать, потом отклоняем.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_declines_voice_pause_when_duck_comes_second() {
-    let mut p = harness::start_env("ducksecond", None, json!({}), &relay_env("b")).await;
-    p.playing();
-    p.music("state", json!(null)).await;
-    p.volume(0.475).await;
-    let r = p.music("pause", json!(null)).await;
-    assert!(r.get("error").is_none(), "{r}");
-    assert_eq!((r["state"]["paused"].clone(), r["state"]["pcm_released"].clone()), (json!(true), json!(false)), "{r}");
-    p.volume(0.1045).await;
-    let st = p.music("state", json!(null)).await;
-    assert!(st["error"].as_str().is_some_and(|e| !e.is_empty()), "{st}");
-    assert_eq!(st["state"]["playing"], true, "{st}");
-    let st = p.music("state", json!(null)).await;
-    assert!(st.get("error").is_none(), "отказ сообщаем один раз: {st}");
-    ms(500).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
-    p.finish().await;
-}
-
-/// Пауза из панели или быстрой командой: приглушения нет, Soloist останавливается.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_real_pause_stops_soloist() {
-    let mut p = harness::start_env("realpause", None, json!({}), &relay_env("c")).await;
-    p.playing();
-    p.music("state", json!(null)).await;
-    p.volume(0.475).await;
-    p.music("pause", json!(null)).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    let st = p.music("state", json!(null)).await;
-    assert_eq!((st["state"]["paused"].clone(), st["state"]["pcm_released"].clone()), (json!(true), json!(null)), "{st}");
-    p.finish().await;
-}
-
-/// «Джарвис, пауза»: музыка уже приглушена давно, это просьба человека.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_pause_asked_during_talk_stops_soloist() {
-    let mut p = harness::start_env("talkpause", None, json!({}), &relay_env("d")).await;
-    p.playing();
-    p.music("state", json!(null)).await;
-    p.volume(0.475).await;
-    p.volume(0.1045).await;
-    ms(1100).await;
-    let r = p.music("pause", json!(null)).await;
-    assert_eq!(r["state"]["paused"], true, "{r}");
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    p.finish().await;
-}
-
-/// Нажали паузу и сразу «продолжить»: отложенная пауза не должна сработать следом.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_resume_cancels_pending_pause() {
-    let mut p = harness::start_env("pauseresume", None, json!({}), &relay_env("e")).await;
-    p.playing();
-    p.music("state", json!(null)).await;
-    p.volume(0.475).await;
-    p.music("pause", json!(null)).await;
-    p.music("resume", json!(null)).await;
-    ms(600).await;
-    assert_ne!(p.log().last().map(String::as_str), Some("pause"), "{:?}", p.log());
     p.finish().await;
 }
 
@@ -646,45 +581,6 @@ async fn slow_soloist_never_delays_answers() {
     p.volume(0.95).await;
     assert!(t.elapsed().as_millis() < 300);
     p.finish().await;
-}
-
-/// Звук Soloist через плагин: `volume` ядра задаёт громкость, как у YouTube.
-#[tokio::test(flavor = "current_thread")]
-async fn relay_applies_core_volume() {
-    use std::io::Write;
-    let dir = std::env::temp_dir().join(format!("spotify-relay-proto-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let fifo = dir.join("in.pcm");
-    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let out = dir.join("out.pcm");
-    let script = dir.join("aplay.sh");
-    std::fs::write(&script, format!("#!/bin/sh\ncat >> '{}'\n", out.display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let capture = dir.join("arecord.sh");
-    std::fs::write(&capture, format!("#!/bin/sh\nexec cat '{}'\n", fifo.display())).unwrap();
-    std::fs::set_permissions(&capture, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let env = [("JARVIS_SPOTIFY_CAPTURE", capture.display().to_string()), ("JARVIS_SPOTIFY_APLAY", script.display().to_string())];
-    let mut p = harness::start_env("relay", None, json!({}), &env).await;
-    p.playing();
-    p.volume(0.18).await;
-    let f2 = fifo.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut f = std::fs::OpenOptions::new().write(true).open(&f2).unwrap();
-        f.write_all(&[0x10, 0x27, 0x10, 0x27]).unwrap(); // 10000, 10000
-    })
-    .await
-    .unwrap();
-    let t = std::time::Instant::now();
-    while std::fs::read(&out).unwrap_or_default().len() < 4 && t.elapsed().as_secs() < 5 {
-        ms(30).await;
-    }
-    assert_eq!(std::fs::read(&out).unwrap(), [0x08, 0x07, 0x08, 0x07]); // 1800 = 10000 * 0.18
-    ms(300).await;
-    assert!(p.log().is_empty(), "паузы быть не должно: {:?}", p.log());
-    p.finish().await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// control.sh с кодом `code` на `play`; прочие команды проходят.

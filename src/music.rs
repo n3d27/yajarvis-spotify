@@ -97,8 +97,6 @@ pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: Option<f64>) -> Option<
 pub struct View {
     /// Ядро остановило источник (`stop`) и ничего нового не включали.
     pub stopped: bool,
-    /// Пауза принята, Soloist вот-вот остановится.
-    pub pausing: bool,
     /// Запуск в работе: что включаем.
     pub starting: Option<String>,
 }
@@ -133,8 +131,8 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
             "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": format!("На паузе {}", label(sp))}),
         None if v.stopped => idle,
         Some(sp) => {
-            let playing = sp.status == "playing" && !v.pausing;
-            let paused = !playing && (sp.status == "paused" || v.pausing);
+            let playing = sp.status == "playing";
+            let paused = sp.status == "paused";
             let status = if playing { format!("Играет {}", label(sp)) } else { format!("На паузе {}", label(sp)) };
             json!({"playing": playing, "active": true, "paused": paused, "repeat": sp.repeat == "track",
                 "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": status})
