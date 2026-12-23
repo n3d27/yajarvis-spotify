@@ -70,9 +70,12 @@ impl Volume {
     }
 }
 
-/// Как у YouTube: тише — сразу, громче — плавно, на 10% разницы за кусок.
+/// Шаг громкости за кусок (20 мс): тише — плавно, но быстро (~0,2 с), громче — на 10% разницы.
 pub fn next_gain(gain: f32, target: f32) -> f32 {
-    if target < gain { target } else { gain + (target - gain) * 0.1 }
+    if (target - gain).abs() < 0.005 {
+        return target;
+    }
+    gain + (target - gain) * if target < gain { 0.35 } else { 0.1 }
 }
 
 /// Умножает сэмплы S16_LE на `gain`. Длина — чётная.
@@ -206,8 +209,14 @@ mod tests {
     }
 
     #[test]
-    fn gain_drops_at_once_and_rises_smoothly() {
-        assert_eq!(next_gain(0.95, 0.18), 0.18);
+    fn gain_fades_down_fast_and_rises_smoothly() {
+        let mut g = 0.95;
+        for _ in 0..10 {
+            let next = next_gain(g, 0.18);
+            assert!(next < g && next >= 0.18 && g - next < 0.3, "{g} -> {next}");
+            g = next;
+        }
+        assert!((g - 0.18).abs() < 0.02, "за 0,2 с: {g}");
         let g = next_gain(0.18, 0.95);
         assert!((g - 0.257).abs() < 0.001, "{g}");
         let mut g = 0.18;

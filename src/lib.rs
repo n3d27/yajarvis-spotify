@@ -1,4 +1,5 @@
 pub mod keys;
+pub mod library;
 pub mod login;
 pub mod music;
 pub mod pick;

@@ -283,25 +283,8 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 }
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
-    if !keys.can_search() {
-        return Err("нет ключей".into());
-    }
-    let url = search_url(&base.api, query, kind);
-    for attempt in 0..2 {
-        let tok = app_token(keys, base).await?;
-        let (u, auth) = (url.clone(), format!("Bearer {tok}"));
-        let r = blocking(move || http("GET", &u, &auth, None)).await??;
-        if r.status == 401 && attempt == 0 {
-            *APP_TOKEN.lock().unwrap() = None;
-            continue;
-        }
-        if !(200..300).contains(&r.status) {
-            return Err(format!("spotify search: HTTP {}", r.status));
-        }
-        let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify search: ответ не разобрать".to_string())?;
-        return Ok(pick(query, kind, &v));
-    }
-    Err("spotify search: HTTP 401".into())
+    let v = app_get(keys, base, search_url(&base.api, query, kind)).await?;
+    Ok(pick(query, kind, &v))
 }
 
 /// Запрос с пользовательским токеном и одним повтором на 401.
@@ -317,6 +300,36 @@ async fn user_call(keys: &Keys, base: &Base, store_path: &Path, method: &'static
         return Ok(r);
     }
     Err("spotify: HTTP 401".into())
+}
+
+/// JSON по пользовательскому токену. Ошибка — код HTTP (0 — нет связи) и причина.
+pub async fn user_get(keys: &Keys, base: &Base, store_path: &Path, url: String) -> Result<Value, (u16, String)> {
+    let r = user_call(keys, base, store_path, "GET", url).await.map_err(|e| (0, e))?;
+    if !(200..300).contains(&r.status) {
+        return Err((r.status, format!("HTTP {}", r.status)));
+    }
+    serde_json::from_str(&r.body).map_err(|_| (0, "ответ не разобрать".to_string()))
+}
+
+/// JSON по токену приложения: поиск не требует входа.
+pub async fn app_get(keys: &Keys, base: &Base, url: String) -> Result<Value, String> {
+    if !keys.can_search() {
+        return Err("нет ключей".into());
+    }
+    for attempt in 0..2 {
+        let tok = app_token(keys, base).await?;
+        let (u, auth) = (url.clone(), format!("Bearer {tok}"));
+        let r = blocking(move || http("GET", &u, &auth, None)).await??;
+        if r.status == 401 && attempt == 0 {
+            *APP_TOKEN.lock().unwrap() = None;
+            continue;
+        }
+        if !(200..300).contains(&r.status) {
+            return Err(format!("spotify search: HTTP {}", r.status));
+        }
+        return serde_json::from_str(&r.body).map_err(|_| "spotify search: ответ не разобрать".to_string());
+    }
+    Err("spotify search: HTTP 401".into())
 }
 
 pub async fn like(keys: &Keys, uri: &str, on: bool, store_path: &Path) -> Result<(), String> {

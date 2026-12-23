@@ -21,11 +21,16 @@ pub enum Want {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Req {
     Play { query: String },
-    PlayId { id: String },
+    PlayId { id: String, title: String },
     PlayLiked { shuffle: bool },
     PlayPlaylist { id: String, query: String, shuffle: bool },
     Related,
-    Enqueue { query: String },
+    Enqueue { query: String, title: String },
+    Library { refresh: bool },
+    Items { id: String, refresh: bool },
+    Search { query: String },
+    /// Подсказок к поиску у Spotify нет.
+    Suggest,
     Pause,
     Resume,
     Stop,
@@ -53,11 +58,16 @@ pub fn parse(params: &Value) -> Req {
     let a = params.get("args").unwrap_or(&Value::Null);
     match op {
         "play" => Req::Play { query: s(a, "query") },
-        "play_id" => Req::PlayId { id: s(a, "id") },
+        "play_id" => Req::PlayId { id: s(a, "id"), title: s(a, "title") },
         "play_liked" => Req::PlayLiked { shuffle: b(a, "shuffle", false) },
         "play_playlist" => Req::PlayPlaylist { id: s(a, "id"), query: s(a, "query"), shuffle: b(a, "shuffle", false) },
+        "play_album" => Req::PlayPlaylist { id: s(a, "id"), query: s(a, "title"), shuffle: b(a, "shuffle", false) },
+        "library" => Req::Library { refresh: b(a, "refresh", false) },
+        "playlist_items" => Req::Items { id: s(a, "id"), refresh: b(a, "refresh", false) },
+        "search" => Req::Search { query: s(a, "query") },
+        "suggest" => Req::Suggest,
         "related" => Req::Related,
-        "enqueue" => Req::Enqueue { query: s(a, "query") },
+        "enqueue" => Req::Enqueue { query: s(a, "query"), title: s(a, "title") },
         "pause" => Req::Pause,
         "resume" => Req::Resume,
         "stop" => Req::Stop,
@@ -87,6 +97,8 @@ pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: Option<f64>) -> Option<
 pub struct View {
     /// Ядро остановило источник (`stop`) и ничего нового не включали.
     pub stopped: bool,
+    /// Пауза принята, Soloist вот-вот остановится.
+    pub pausing: bool,
     /// Запуск в работе: что включаем.
     pub starting: Option<String>,
 }
@@ -121,8 +133,8 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
             "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": format!("На паузе {}", label(sp))}),
         None if v.stopped => idle,
         Some(sp) => {
-            let playing = sp.status == "playing";
-            let paused = !playing && sp.status == "paused";
+            let playing = sp.status == "playing" && !v.pausing;
+            let paused = !playing && (sp.status == "paused" || v.pausing);
             let status = if playing { format!("Играет {}", label(sp)) } else { format!("На паузе {}", label(sp)) };
             json!({"playing": playing, "active": true, "paused": paused, "repeat": sp.repeat == "track",
                 "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": status})
@@ -131,7 +143,8 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
     }
 }
 
-pub fn snapshot(sp: Option<&SpotState>, v: &View, can_like: bool) -> Value {
+/// `liked` — известные лайки (uri): по ним панель рисует сердечки. `None` — вход не выполнен.
+pub fn snapshot(sp: Option<&SpotState>, v: &View, liked: Option<&[String]>, next: &[Value]) -> Value {
     let r = remote(sp, v);
     let sp = sp.filter(|_| v.starting.is_none());
     json!({
@@ -143,11 +156,12 @@ pub fn snapshot(sp: Option<&SpotState>, v: &View, can_like: bool) -> Value {
         "track": sp.map_or(Value::Null, track),
         "pos": r["pos"],
         "dur": sp.map_or(0.0, |s| s.dur_ms as f64 / 1000.0),
-        "next": [],
+        "next": if sp.is_some() { next } else { &[] },
         "queue": 0,
         "can_next": sp.is_some(),
-        "can_like": can_like && sp.is_some(),
-        "liked": false,
+        "can_like": liked.is_some() && sp.is_some(),
+        "liked": sp.is_some_and(|s| liked.is_some_and(|l| l.contains(&s.uri))),
+        "liked_ids": liked.unwrap_or_default(),
         "repeat": r["repeat"],
         "cover": sp.map_or("", |s| s.cover.as_str()),
         "link": sp.map_or(String::new(), |s| link(&s.uri)),
@@ -394,7 +408,7 @@ mod tests {
 
     #[test]
     fn snapshot_fields() {
-        let v = snapshot(Some(&sp("playing")), &View::default(), true);
+        let v = snapshot(Some(&sp("playing")), &View::default(), Some(&[]), &[]);
         assert_eq!(v["source"], "spotify");
         assert_eq!(v["source_name"], "Spotify");
         assert_eq!(v["playing"], true);
@@ -402,11 +416,11 @@ mod tests {
         assert_eq!(v["can_like"], true);
         assert_eq!(v["link"], "https://open.spotify.com/track/abc");
         assert_eq!(v["track"]["Author"], "Кино");
-        let v = snapshot(None, &View::default(), true);
+        let v = snapshot(None, &View::default(), Some(&[]), &[]);
         assert_eq!(v["playing"], false);
         assert_eq!(v["track"], Value::Null);
         assert_eq!(v["can_like"], false);
-        assert_eq!(snapshot(Some(&sp("playing")), &View::default(), false)["can_like"], false);
+        assert_eq!(snapshot(Some(&sp("playing")), &View::default(), None, &[])["can_like"], false);
     }
 
     fn play(want: Want, q: &str) -> Option<Phrase> {

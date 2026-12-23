@@ -33,7 +33,16 @@ pub struct SpotState {
 
 /// Разбор `soloist ctl now --json`. Мусор и состояние без трека — `None`.
 pub fn parse_now(json: &str) -> Option<SpotState> {
-    let v: Value = serde_json::from_str(json.trim()).ok()?;
+    parse_state(&serde_json::from_str(json.trim()).ok()?)
+}
+
+/// `queue --json`: у каждого элемента `upcoming` тот же `item`, что в `now`.
+pub fn parse_upcoming(json: &str) -> Vec<SpotState> {
+    let v: Value = serde_json::from_str(json.trim()).unwrap_or_default();
+    v.get("upcoming").and_then(Value::as_array).into_iter().flatten().filter_map(parse_state).collect()
+}
+
+fn parse_state(v: &Value) -> Option<SpotState> {
     let item = v.get("item")?;
     let uri = item.get("uri")?.as_str()?.to_string();
     if uri.is_empty() {
@@ -302,6 +311,12 @@ impl Soloist {
                 None => Probe::Idle,
             },
         }
+    }
+
+    /// Что сыграет дальше: сначала очередь человека, затем плейлист.
+    pub async fn upcoming(&self, n: usize) -> Option<Vec<SpotState>> {
+        let (ok, out) = self.run(self.ctl_cmd(&["queue", &n.to_string(), "--json"]), NOW_TIMEOUT).await?;
+        ok.then(|| parse_upcoming(&String::from_utf8_lossy(&out)))
     }
 
     async fn now_raw(&self) -> Option<String> {

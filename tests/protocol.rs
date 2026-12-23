@@ -65,7 +65,7 @@ mod harness {
         // `soloist ctl -w <addr> <команда> …`: `now` читает now.json, остальное пишется в журнал.
         std::fs::write(
             solo.join("bin/soloist"),
-            format!("#!/bin/sh\nshift 3\nif [ \"$1\" = now ]; then cat '{dir}/now.json'; else echo \"ctl $*\" >> '{dir}/log'; fi\n"),
+            format!("#!/bin/sh\nshift 3\nif [ \"$1\" = now ]; then cat '{dir}/now.json'; elif [ \"$1\" = queue ]; then cat '{dir}/queue.json' 2>/dev/null || true; else echo \"ctl $*\" >> '{dir}/log'; fi\n"),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -390,6 +390,136 @@ async fn volume_never_pauses_soloist() {
     p.finish().await;
 }
 
+/// Файлы ретранслятора: с ними плагин считает, что звук Soloist идёт через него.
+fn relay_env(tag: &str) -> Vec<(&'static str, String)> {
+    let dir = std::env::temp_dir().join(format!("spotify-duck-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    vec![("JARVIS_SPOTIFY_CAPTURE", "sleep 30".into()), ("JARVIS_SPOTIFY_APLAY", "cat".into())]
+}
+
+/// Ядро услышало «Джарвис»: приглушило музыку и просит паузу. Динамик через плагин не занят,
+/// поэтому паузу отклоняем: музыка остаётся тихо играть, как YouTube.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_declines_voice_pause_after_duck() {
+    let mut p = harness::start_env("duckfirst", None, json!({}), &relay_env("a")).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.volume(0.475).await;
+    p.volume(0.1045).await;
+    let r = p.music("pause", json!(null)).await;
+    assert!(r["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+    assert_eq!(r["state"]["playing"], true, "{r}");
+    ms(500).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// То же, но `pause` обогнала приглушение: пока неясно, просим подождать, потом отклоняем.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_declines_voice_pause_when_duck_comes_second() {
+    let mut p = harness::start_env("ducksecond", None, json!({}), &relay_env("b")).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.volume(0.475).await;
+    let r = p.music("pause", json!(null)).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!((r["state"]["paused"].clone(), r["state"]["pcm_released"].clone()), (json!(true), json!(false)), "{r}");
+    p.volume(0.1045).await;
+    let st = p.music("state", json!(null)).await;
+    assert!(st["error"].as_str().is_some_and(|e| !e.is_empty()), "{st}");
+    assert_eq!(st["state"]["playing"], true, "{st}");
+    let st = p.music("state", json!(null)).await;
+    assert!(st.get("error").is_none(), "отказ сообщаем один раз: {st}");
+    ms(500).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// Пауза из панели или быстрой командой: приглушения нет, Soloist останавливается.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_real_pause_stops_soloist() {
+    let mut p = harness::start_env("realpause", None, json!({}), &relay_env("c")).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.volume(0.475).await;
+    p.music("pause", json!(null)).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    let st = p.music("state", json!(null)).await;
+    assert_eq!((st["state"]["paused"].clone(), st["state"]["pcm_released"].clone()), (json!(true), json!(null)), "{st}");
+    p.finish().await;
+}
+
+/// «Джарвис, пауза»: музыка уже приглушена давно, это просьба человека.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_pause_asked_during_talk_stops_soloist() {
+    let mut p = harness::start_env("talkpause", None, json!({}), &relay_env("d")).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.volume(0.475).await;
+    p.volume(0.1045).await;
+    ms(1100).await;
+    let r = p.music("pause", json!(null)).await;
+    assert_eq!(r["state"]["paused"], true, "{r}");
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    p.finish().await;
+}
+
+/// Нажали паузу и сразу «продолжить»: отложенная пауза не должна сработать следом.
+#[tokio::test(flavor = "current_thread")]
+async fn relay_resume_cancels_pending_pause() {
+    let mut p = harness::start_env("pauseresume", None, json!({}), &relay_env("e")).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.volume(0.475).await;
+    p.music("pause", json!(null)).await;
+    p.music("resume", json!(null)).await;
+    ms(600).await;
+    assert_ne!(p.log().last().map(String::as_str), Some("pause"), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// «Плеер» панели: без входа медиатека открывается с подсказкой, а не с «неизвестной командой».
+#[tokio::test(flavor = "current_thread")]
+async fn library_without_login_explains_what_to_do() {
+    let mut p = harness::start("libnologin", None).await;
+    let r = p.music("library", json!({"refresh": false})).await;
+    assert!(r.get("error").is_none(), "{r}");
+    assert!(r["value"]["error"].as_str().unwrap().contains("Войти в Spotify"), "{r}");
+    assert_eq!(p.music("suggest", json!({"query": "ки"})).await["value"]["suggestions"], json!([]));
+    p.finish().await;
+}
+
+/// Панель включает и ставит в очередь по ссылке, а не словами: поиск тут не нужен.
+#[tokio::test(flavor = "current_thread")]
+async fn panel_plays_albums_playlists_and_queues_by_uri() {
+    let mut p = harness::start("byuri", None).await;
+    p.playing();
+    let r = p.music("enqueue", json!({"id": "spotify:track:abc", "query": "spotify:track:abc", "title": "Песня"})).await;
+    assert_eq!(r["value"]["Title"], "Песня", "{r}");
+    assert_eq!(p.wait_log(1).await, ["ctl add-to-queue spotify:track:abc"]);
+    p.music("play_album", json!({"id": "spotify:album:xyz", "shuffle": false})).await;
+    p.music("play_playlist", json!({"id": "liked", "shuffle": false})).await;
+    let log = p.wait_log(5).await;
+    assert!(log.contains(&"play spotify:album:xyz".to_string()) && log.iter().any(|l| l.starts_with("play spotify:user:")), "{log:?}");
+    p.finish().await;
+}
+
+/// «Дальше» в «Плеере»: очередь Soloist.
+#[tokio::test(flavor = "current_thread")]
+async fn snapshot_lists_upcoming_tracks() {
+    let mut p = harness::start("upcoming", None).await;
+    p.playing();
+    let item = |id: &str, name: &str| json!({"uid": id, "source": "queue", "item": {"uri": format!("spotify:track:{id}"), "decorations": {"identity": {"name": name}}}});
+    std::fs::write(p.solo.join("queue.json"), json!({"type": "queue_changed", "upcoming": [item("a", "Первый"), item("b", "Второй")]}).to_string()).unwrap();
+    p.music("snapshot", json!(null)).await;
+    ms(400).await;
+    let v = p.music("snapshot", json!(null)).await["value"].clone();
+    let titles: Vec<_> = v["next"].as_array().unwrap().iter().map(|t| t["Title"].clone()).collect();
+    assert_eq!(titles, ["Первый", "Второй"], "{v}");
+    p.finish().await;
+}
+
 /// Сразу после запуска трека Soloist бывает занят и на `now` отвечает пусто. Ядро 0.10.39 снимает
 /// источник с активных по первому же `active:false` и обратно уже не подхватывает, поэтому
 /// короткий сбой опроса — не остановка: плагин держит последнее известное состояние.
@@ -479,16 +609,14 @@ fn settings_json_is_valid_manifest() {
     }
     assert_eq!(m["api"], 1);
     assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
-    // В панели только переключатель страницы входа: ключи и вход живут на странице :8899.
+    // Вход и ключи — кнопками карточки; отдельная страница входа по желанию.
     let keys: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
     assert_eq!(keys, ["login_page"]);
     assert_eq!(m["settings"][0]["type"], "bool");
-    assert_eq!(m["settings"][0]["default"], true);
+    assert_eq!(m["settings"][0]["default"], false);
+    let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], "0.3.4");
-    // Панель выводит описание простым текстом, а подпись переключателя — жирной отдельной строкой:
-    // адрес страницы живёт в подписи.
-    let label = m["settings"][0]["label"].as_str().unwrap();
-    assert!(label.contains("http://<ip колонки>:8899"), "{label}");
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());

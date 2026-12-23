@@ -359,3 +359,36 @@ async fn get_makes_no_outbound_calls() {
     }
     assert_eq!(log.lock().unwrap().len(), calls);
 }
+
+/// Вход из карточки плагина: ключи по шагам, ссылка, вставленный адрес, статус и выход.
+#[tokio::test(flavor = "current_thread")]
+async fn card_login_goes_step_by_step() {
+    use std::time::Instant;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = stub_spotify(log).await;
+    let dir = tmpdir("card");
+    let mut s: Map<String, Value> = Map::new();
+    s.insert("soloist_dir".into(), dir.join("no-soloist").display().to_string().into());
+    let l = Login::new(dir, s, base, Box::new(|_| {}));
+    let act = async |a: &str, step: &str, v: &str| l.card_action(a, step, v, Instant::now()).await;
+
+    assert!(act("status", "", "").await["message"].as_str().unwrap().contains("не выполнен"));
+    assert_eq!(act("login", "", "").await["prompt"]["step"], "client_id");
+    let r = act("login", "client_id", ID).await;
+    assert_eq!((r["prompt"]["step"].clone(), r["prompt"]["type"].clone()), (json!("client_secret"), json!("password")));
+    let r = act("login", "client_secret", SECRET).await;
+    let m = r["message"].as_str().unwrap().to_string();
+    assert_eq!(r["prompt"]["step"], "url");
+    assert!(!m.contains(SECRET) && m.contains("accounts.spotify.com/authorize"), "{m}");
+    // Ядро не пропускает сообщения длиннее 500 знаков и подписи длиннее 120.
+    assert!(m.chars().count() + 32 <= 500, "{}", m.chars().count());
+    assert!(r["prompt"]["label"].as_str().unwrap().chars().count() <= 120);
+
+    let bad = act("login", "url", "http://127.0.0.1:8888/callback?code=GOOD&state=чужой").await;
+    assert_eq!(bad["prompt"]["step"], "url", "{bad}");
+    let state = m.rsplit("state=").next().unwrap().to_string();
+    let ok = act("login", "url", &format!("http://127.0.0.1:8888/callback?code=GOODCODE12345&state={state}")).await;
+    assert!(ok["message"].as_str().unwrap().contains("Вход выполнен"), "{ok}");
+    assert!(ok.get("prompt").is_none(), "{ok}");
+    assert!(act("logout", "", "").await["message"].as_str().unwrap().contains("Вышли"));
+}

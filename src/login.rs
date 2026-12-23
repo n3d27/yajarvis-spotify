@@ -4,7 +4,7 @@
 
 use crate::keys::{self, Keys, Source, Sources};
 use crate::web::{self, Base, enc};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 pub const PORT: u16 = 8899;
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
-pub const SCOPE: &str = "user-library-read user-library-modify user-read-private";
+pub const SCOPE: &str = "user-library-read user-library-modify user-read-private playlist-read-private playlist-read-collaborative";
 pub const AUTHORIZE: &str = "https://accounts.spotify.com/authorize";
 /// Предел тела запроса.
 pub const MAX_BODY: usize = 16 * 1024;
@@ -607,8 +607,29 @@ pub struct Login {
     csrf: String,
     sessions: Mutex<Sessions>,
     name: Mutex<Option<(Result<String, ()>, Instant)>>,
+    /// Вход из карточки плагина в панели: его сеанс и введённый Client ID до ввода секрета.
+    card: Mutex<Card>,
     on_change: OnChange,
 }
+
+#[derive(Default)]
+struct Card {
+    sid: Option<String>,
+    client_id: String,
+}
+
+/// Ответ карточке плагина: сообщение и, если нужно, следующее поле.
+fn card(message: &str, prompt: Option<(&str, &str, &str)>) -> Value {
+    let mut v = json!({"message": message});
+    if let Some((step, kind, label)) = prompt {
+        v["prompt"] = json!({"step": step, "type": kind, "label": label});
+    }
+    v
+}
+
+const ASK_ID: (&str, &str, &str) = ("client_id", "text", "Client ID");
+const ASK_SECRET: (&str, &str, &str) = ("client_secret", "password", "Client Secret");
+const ASK_URL: (&str, &str, &str) = ("url", "text", "Адрес страницы, которая не открылась (http://127.0.0.1:8888/callback?…)");
 
 impl Login {
     /// `on_change` вызывается после сохранения или удаления данных: пересобрать ключи и сбросить кэши токенов.
@@ -620,6 +641,7 @@ impl Login {
             csrf: random_hex(16),
             sessions: Mutex::new(Sessions::default()),
             name: Mutex::new(None),
+            card: Mutex::new(Card::default()),
             on_change,
         }
     }
@@ -712,7 +734,7 @@ impl Login {
                 }
                 let flash = match req.path.as_str() {
                     "/creds" => self.save_creds(&form),
-                    "/code" => self.exchange(&form, now, sid.as_deref()).await,
+                    "/code" => self.exchange(form_get(&form, "url"), now, sid.as_deref()).await,
                     _ => self.logout(),
                 };
                 self.page(flash, now, sid.as_deref())
@@ -747,12 +769,12 @@ impl Login {
         }
     }
 
-    async fn exchange(&self, form: &[(String, String)], now: Instant, sid: Option<&str>) -> Flash {
+    async fn exchange(&self, url: &str, now: Instant, sid: Option<&str>) -> Flash {
         let (keys, src) = self.keys_now();
         if !keys.can_search() {
             return Flash::Err("Сначала сохраните ключи приложения (шаг 1).".into());
         }
-        let pasted = match parse_pasted(form_get(form, "url")) {
+        let pasted = match parse_pasted(url) {
             Ok(p) => p,
             Err(PasteError::Empty) => return Flash::Err("Вставьте адрес страницы, которая не загрузилась.".into()),
             Err(PasteError::Denied) => return Flash::Err("Вход отменён в Spotify. Начните заново с шага 2.".into()),
@@ -796,6 +818,71 @@ impl Login {
             }
             Err(_) => Flash::Ok(format!("Готово! Вход выполнен.{tail}")),
         }
+    }
+
+    /// Кнопки карточки плагина в панели (RPC `panel.action`): тот же вход, но по шагам.
+    /// Панель пускает сюда только вошедшего в неё человека.
+    pub async fn card_action(&self, action: &str, step: &str, value: &str, now: Instant) -> Value {
+        let said = |f: Flash| match f {
+            // Тексты общие со страницей входа, но шагов с номерами в карточке нет.
+            Flash::Ok(m) | Flash::Err(m) => m
+                .replace("Начните заново с шага 2.", "Нажмите «Войти в Spotify» ещё раз.")
+                .replace("Нажмите «Войти через Spotify» ещё раз (шаг 2).", "Нажмите «Войти в Spotify» ещё раз."),
+            Flash::None => String::new(),
+        };
+        match (action, step) {
+            ("login", "") if !self.keys_now().0.can_search() => card(
+                "Нужны ключи Spotify. На developer.spotify.com/dashboard нажмите Create app, в Redirect URIs добавьте http://127.0.0.1:8888/callback и скопируйте Client ID и Client Secret из Settings.",
+                Some(ASK_ID),
+            ),
+            ("login", "") => self.card_link(now),
+            ("login", "client_id") => {
+                self.card.lock().unwrap().client_id = value.trim().to_string();
+                card("", Some(ASK_SECRET))
+            }
+            ("login", "client_secret") => {
+                let id = std::mem::take(&mut self.card.lock().unwrap().client_id);
+                let form = [("client_id".to_string(), id), ("client_secret".to_string(), value.to_string())];
+                match self.save_creds(&form) {
+                    Flash::Err(m) => card(&m, Some(ASK_ID)),
+                    _ => self.card_link(now),
+                }
+            }
+            ("login", "url") => {
+                let sid = self.card.lock().unwrap().sid.clone();
+                match self.exchange(value, now, sid.as_deref()).await {
+                    f @ Flash::Err(_) => card(&said(f), Some(ASK_URL)),
+                    f => card(&said(f), None),
+                }
+            }
+            ("status", _) => {
+                self.refresh_name().await;
+                let (keys, src) = self.keys_now();
+                let m = match self.who(&keys) {
+                    None => "Вход не выполнен: музыка играет, но лайки, плейлисты и поиск недоступны.".to_string(),
+                    Some(Who::Known(n)) if src.refresh_token == Source::Conf => {
+                        format!("Вход выполнен: {n} (из настроек Soloist). Если не видны плейлисты, нажмите «Войти в Spotify».")
+                    }
+                    Some(Who::Known(n)) => format!("Вход выполнен: {n}."),
+                    Some(_) => "Вход сохранён, но Spotify сейчас не отвечает или его отозвали. Попробуйте войти заново.".to_string(),
+                };
+                card(&m, None)
+            }
+            ("logout", _) => {
+                self.logout();
+                let left = self.keys_now().0.has_user();
+                card(if left { "Вышли. Остался вход из настроек Soloist: его плагин не удаляет." } else { "Вышли из Spotify." }, None)
+            }
+            _ => card("Неизвестное действие.", None),
+        }
+    }
+
+    fn card_link(&self, now: Instant) -> Value {
+        let keys = self.keys_now().0;
+        let mut c = self.card.lock().unwrap();
+        let (sid, state) = self.sessions.lock().unwrap().issue(c.sid.as_deref(), now, || random_hex(16));
+        c.sid = Some(sid);
+        card(&format!("Откройте ссылку, нажмите «Принять» и вставьте сюда адрес страницы с ошибкой: {}", authorize_url(&keys.client_id, &state)), Some(ASK_URL))
     }
 
     fn logout(&self) -> Flash {
@@ -1044,7 +1131,7 @@ mod tests {
         let u = authorize_url("cid 1", "st&1");
         assert!(u.starts_with("https://accounts.spotify.com/authorize?client_id=cid%201&response_type=code&"));
         assert!(u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"));
-        assert!(u.contains("scope=user-library-read%20user-library-modify%20user-read-private"));
+        assert!(u.contains("scope=user-library-read%20user-library-modify%20user-read-private%20playlist-read-private%20playlist-read-collaborative"));
         assert!(u.contains("show_dialog=true"));
         assert!(u.ends_with("state=st%261"));
     }
