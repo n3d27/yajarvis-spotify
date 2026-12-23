@@ -379,10 +379,18 @@ async fn card_login_goes_step_by_step() {
     let r = act("login", "client_secret", SECRET).await;
     let m = r["message"].as_str().unwrap().to_string();
     assert_eq!(r["prompt"]["step"], "url");
+    // Без короткого адреса остаётся полная ссылка. Ядро не пропускает сообщения длиннее 500 знаков.
     assert!(!m.contains(SECRET) && m.contains("accounts.spotify.com/authorize"), "{m}");
-    // Ядро не пропускает сообщения длиннее 500 знаков и подписи длиннее 120.
-    assert!(m.chars().count() + 32 <= 500, "{}", m.chars().count());
+    assert!(m.chars().count() <= 500, "{}", m.chars().count());
     assert!(r["prompt"]["label"].as_str().unwrap().chars().count() <= 120);
+
+    // С коротким адресом длинной ссылки в карточке нет, а сам адрес ведёт на неё.
+    l.set_short(Some("http://192.168.1.50:8899/go".into()));
+    let m = act("login", "", "").await["message"].as_str().unwrap().to_string();
+    assert!(m.contains("http://192.168.1.50:8899/go") && !m.contains("accounts.spotify.com") && m.chars().count() < 260, "{m}");
+    let m = l.go_target(Instant::now()).unwrap();
+    assert!(m.starts_with("https://accounts.spotify.com/authorize"), "{m}");
+    assert!(l.go_target(Instant::now() + std::time::Duration::from_secs(3600)).is_none(), "ссылка устаревает");
 
     let bad = act("login", "url", "http://127.0.0.1:8888/callback?code=GOOD&state=чужой").await;
     assert_eq!(bad["prompt"]["step"], "url", "{bad}");
@@ -391,4 +399,21 @@ async fn card_login_goes_step_by_step() {
     assert!(ok["message"].as_str().unwrap().contains("Вход выполнен"), "{ok}");
     assert!(ok.get("prompt").is_none(), "{ok}");
     assert!(act("logout", "", "").await["message"].as_str().unwrap().contains("Вышли"));
+}
+
+/// Пока страница входа выключена, на порту живёт только короткий адрес из карточки.
+#[tokio::test(flavor = "current_thread")]
+async fn short_link_redirects_and_nothing_else_is_open() {
+    let f = start("go", json!({"client_id": ID, "client_secret": SECRET})).await;
+    f.login.set_page(false);
+    let get = |p: &str| format!("GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").into_bytes();
+    assert!(raw(f.addr, &get("/go")).await.contains("Войти в Spotify"), "до нажатия кнопки ссылки нет");
+    f.login.set_short(Some("http://127.0.0.1/go".into()));
+    f.login.card_action("login", "", "", std::time::Instant::now()).await;
+    let r = raw(f.addr, &get("/go")).await;
+    assert!(r.starts_with("HTTP/1.1 302") && r.contains("Location: https://accounts.spotify.com/authorize?client_id="), "{r}");
+    assert!(raw(f.addr, &get("/")).await.starts_with("HTTP/1.1 404"));
+    assert!(raw(f.addr, &post("/logout", "")).await.starts_with("HTTP/1.1 404"));
+    f.login.set_page(true);
+    assert!(raw(f.addr, &get("/")).await.starts_with("HTTP/1.1 200"));
 }

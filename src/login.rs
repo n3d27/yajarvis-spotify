@@ -1,5 +1,5 @@
 //! Страница входа в Spotify: маленький HTTP/1.1-сервер на tokio, доступный только из домашней сети.
-//! Открывается с телефона: `http://<ip колонки>:8899`. Секреты, коды и токены на страницу
+//! Запасная страница `http://<ip колонки>:8899`; основной вход — кнопками карточки в панели. Секреты, коды и токены на страницу
 //! и в журнал не попадают.
 
 use crate::keys::{self, Keys, Source, Sources};
@@ -7,6 +7,7 @@ use crate::web::{self, Base, enc};
 use serde_json::{Map, Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +23,7 @@ pub const MAX_BODY: usize = 16 * 1024;
 const MAX_HEAD: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDLE_TIMEOUT: Duration = Duration::from_secs(40);
-const STATE_TTL: Duration = Duration::from_secs(15 * 60);
+pub const STATE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Свежее состояние входа используется повторно, чтобы GET не плодил записи.
 const STATE_REUSE: Duration = Duration::from_secs(5 * 60);
 const SESSION_CAP: usize = 16;
@@ -446,12 +447,15 @@ pub struct Response {
     pub body: String,
     /// Значение для `Set-Cookie`.
     pub cookie: Option<String>,
+    /// Куда перейти (ответ 302). Только адреса, которые построили мы сами.
+    pub location: Option<String>,
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        302 => "Found",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -467,17 +471,18 @@ fn reason(status: u16) -> &'static str {
 
 impl Response {
     pub fn plain(status: u16, text: &str) -> Response {
-        Response { status, cookie: None, body: format!("<!doctype html><meta charset=utf-8><title>{status}</title><p>{}", html_escape(text)) }
+        Response { status, cookie: None, location: None, body: format!("<!doctype html><meta charset=utf-8><title>{status}</title><p>{}", html_escape(text)) }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let body = if self.status == 204 { "" } else { &self.body };
         let head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n{}{}Cache-Control: no-store\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nConnection: close\r\n\r\n",
             self.status,
             reason(self.status),
             body.len(),
-            self.cookie.as_ref().map(|c| format!("Set-Cookie: sid={c}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900\r\n")).unwrap_or_default()
+            self.cookie.as_ref().map(|c| format!("Set-Cookie: sid={c}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900\r\n")).unwrap_or_default(),
+            self.location.as_ref().map(|l| format!("Location: {l}\r\n")).unwrap_or_default()
         );
         let mut v = head.into_bytes();
         v.extend_from_slice(body.as_bytes());
@@ -609,6 +614,8 @@ pub struct Login {
     name: Mutex<Option<(Result<String, ()>, Instant)>>,
     /// Вход из карточки плагина в панели: его сеанс и введённый Client ID до ввода секрета.
     card: Mutex<Card>,
+    /// Открыта ли страница входа целиком. Иначе на порту отвечает только короткий адрес `/go`.
+    page_open: AtomicBool,
     on_change: OnChange,
 }
 
@@ -616,6 +623,10 @@ pub struct Login {
 struct Card {
     sid: Option<String>,
     client_id: String,
+    /// Полная ссылка Spotify, на которую ведёт короткий адрес, и когда её выдали.
+    link: Option<(String, Instant)>,
+    /// Короткий адрес на колонке, если удалось занять порт.
+    short: Option<String>,
 }
 
 /// Ответ карточке плагина: сообщение и, если нужно, следующее поле.
@@ -629,7 +640,7 @@ fn card(message: &str, prompt: Option<(&str, &str, &str)>) -> Value {
 
 const ASK_ID: (&str, &str, &str) = ("client_id", "text", "Client ID");
 const ASK_SECRET: (&str, &str, &str) = ("client_secret", "password", "Client Secret");
-const ASK_URL: (&str, &str, &str) = ("url", "text", "Адрес страницы, которая не открылась (http://127.0.0.1:8888/callback?…)");
+const ASK_URL: (&str, &str, &str) = ("url", "text", "Адрес из строки браузера, начинается с http://127.0.0.1:8888");
 
 impl Login {
     /// `on_change` вызывается после сохранения или удаления данных: пересобрать ключи и сбросить кэши токенов.
@@ -642,6 +653,7 @@ impl Login {
             sessions: Mutex::new(Sessions::default()),
             name: Mutex::new(None),
             card: Mutex::new(Card::default()),
+            page_open: AtomicBool::new(true),
             on_change,
         }
     }
@@ -710,7 +722,7 @@ impl Login {
         let (pid, psec) = keys::load_creds(&self.data_dir);
         let can_logout = !pid.is_empty() || !psec.is_empty() || !keys::page_token(&self.store()).is_empty();
         let v = View { csrf: self.csrf.clone(), flash, logged, keys, sources, authorize, can_logout };
-        Response { status: 200, body: render(&v), cookie }
+        Response { status: 200, body: render(&v), cookie, location: None }
     }
 
     pub async fn handle(&self, req: &Request, now: Instant) -> Response {
@@ -718,10 +730,19 @@ impl Login {
         if !req.header("host").is_some_and(host_ok) {
             return Response::plain(403, "Откройте страницу по IP-адресу колонки.");
         }
+        if req.path == "/go" {
+            return match self.go_target(now) {
+                Some(l) => Response { status: 302, body: String::new(), cookie: None, location: Some(l) },
+                None => Response::plain(404, "Ссылка устарела. В панели нажмите «Войти в Spotify» ещё раз."),
+            };
+        }
+        if !self.page_is_open() {
+            return Response::plain(404, "Страница входа выключена. Войдите кнопкой в панели: Настройки → Плагины → Spotify.");
+        }
         let sid = session_from_cookie(req.header("cookie"));
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/") => self.page(Flash::None, now, sid.as_deref()),
-            ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None },
+            ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None, location: None },
             ("POST", "/creds" | "/code" | "/logout") => {
                 // Форма должна прийти с этой же страницы.
                 let host = req.header("host").unwrap_or("");
@@ -852,7 +873,10 @@ impl Login {
                 let sid = self.card.lock().unwrap().sid.clone();
                 match self.exchange(value, now, sid.as_deref()).await {
                     f @ Flash::Err(_) => card(&said(f), Some(ASK_URL)),
-                    f => card(&said(f), None),
+                    f => {
+                        self.card.lock().unwrap().link = None;
+                        card(&said(f), None)
+                    }
                 }
             }
             ("status", _) => {
@@ -882,7 +906,33 @@ impl Login {
         let mut c = self.card.lock().unwrap();
         let (sid, state) = self.sessions.lock().unwrap().issue(c.sid.as_deref(), now, || random_hex(16));
         c.sid = Some(sid);
-        card(&format!("Откройте ссылку, нажмите «Принять» и вставьте сюда адрес страницы с ошибкой: {}", authorize_url(&keys.client_id, &state)), Some(ASK_URL))
+        let link = authorize_url(&keys.client_id, &state);
+        let m = match &c.short {
+            Some(short) => format!(
+                "1. Откройте {short} и нажмите «Принять». 2. Появится страница с ошибкой, так и должно быть. 3. Скопируйте её адрес из строки браузера и вставьте ниже."
+            ),
+            None => format!("Откройте ссылку, нажмите «Принять», скопируйте адрес страницы с ошибкой и вставьте ниже: {link}"),
+        };
+        c.link = Some((link, now));
+        card(&m, Some(ASK_URL))
+    }
+
+    /// Куда ведёт короткий адрес; живёт столько же, сколько вход.
+    pub fn go_target(&self, now: Instant) -> Option<String> {
+        let c = self.card.lock().unwrap();
+        c.link.as_ref().filter(|(_, at)| now.saturating_duration_since(*at) < STATE_TTL).map(|(l, _)| l.clone())
+    }
+
+    pub fn set_short(&self, url: Option<String>) {
+        self.card.lock().unwrap().short = url;
+    }
+
+    pub fn set_page(&self, open: bool) {
+        self.page_open.store(open, Ordering::Relaxed);
+    }
+
+    pub fn page_is_open(&self) -> bool {
+        self.page_open.load(Ordering::Relaxed)
     }
 
     fn logout(&self) -> Flash {
@@ -1213,7 +1263,7 @@ mod tests {
         let r = Response::plain(403, "x").to_bytes();
         let t = String::from_utf8(r).unwrap();
         assert!(!t.contains("Set-Cookie"));
-        let c = Response { status: 200, body: String::new(), cookie: Some("abc".into()) };
+        let c = Response { status: 200, body: String::new(), cookie: Some("abc".into()), location: None };
         assert!(String::from_utf8(c.to_bytes()).unwrap().contains("Set-Cookie: sid=abc; HttpOnly; SameSite=Strict; Path=/;"));
         assert!(t.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(t.contains("Cache-Control: no-store\r\n"));

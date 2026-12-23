@@ -977,7 +977,44 @@ impl SpotifyPlugin {
     }
 
     /// Включает или выключает страницу входа. Занятый порт не мешает плагину работать.
+    /// Короткий адрес для входа из карточки. Если страница входа выключена, порт открыт
+    /// только на время входа и только для этого адреса.
+    fn open_short_link(&self) {
+        let ip = login::pick_lan_ip(&login::interfaces());
+        let mut server = self.server.lock().unwrap();
+        if server.as_ref().is_none_or(|h| h.is_finished()) {
+            let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
+            match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
+                Ok((_, h)) => {
+                    let (stop, login) = (h.abort_handle(), self.login.clone());
+                    tokio::spawn(async move {
+                        // Закрываем, когда ссылка устарела, если страницу входа за это время не включили.
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            if login.page_is_open() {
+                                return;
+                            }
+                            if login.go_target(Instant::now()).is_none() {
+                                stop.abort();
+                                return;
+                            }
+                        }
+                    });
+                    self.login.set_page(false);
+                    *server = Some(h);
+                }
+                Err(e) => {
+                    eprintln!("spotify-плагин: короткий адрес входа не открылся: {e}");
+                    self.login.set_short(None);
+                    return;
+                }
+            }
+        }
+        self.login.set_short(ip.map(|ip| format!("http://{ip}:{}/go", login::PORT)));
+    }
+
     fn apply_login_page(&self, want: bool) {
+        self.login.set_page(want);
         let mut server = self.server.lock().unwrap();
         if !want {
             if let Some(h) = server.take() {
@@ -1019,6 +1056,9 @@ impl Plugin for SpotifyPlugin {
         let method = method.to_string();
         let sh = self.shared();
         let login = self.login.clone();
+        if method == "panel.action" && params.get("action").and_then(Value::as_str) == Some("login") {
+            self.open_short_link();
+        }
         Box::pin(async move {
             match method.as_str() {
                 // Кнопки карточки плагина в панели. Значения полей в журнал не пишем.
