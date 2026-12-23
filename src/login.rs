@@ -3,6 +3,7 @@
 //! Секреты, коды и токены на страницу и в журнал не попадают.
 
 use crate::keys::{self, Keys, Source, Sources};
+use crate::setup::{Order, Setup, Stage};
 use crate::web::{self, Base, enc};
 use serde_json::{Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -531,9 +532,10 @@ pub struct View {
     /// `None` — ключей ещё нет.
     pub links: Option<Links>,
     pub player: Player,
+    pub stage: Stage,
 }
 
-const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0f1218;color:#e6e9ef;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:22px;margin:8px 0 16px}h2{font-size:17px;margin:0 0 8px}section{background:#181c25;border:1px solid #262c39;border-radius:12px;padding:14px 16px;margin:0 0 14px}p{margin:6px 0}ol,ul{margin:6px 0;padding-left:22px}.muted{color:#9aa3b5;font-size:14px}.ok{color:#4ade80}.bad{color:#f59e0b}.err{background:#3a1b1b;border:1px solid #7a2b2b;border-radius:8px;padding:10px 12px;margin:0 0 14px}.good{background:#14301f;border:1px solid #226b3c;border-radius:8px;padding:10px 12px;margin:0 0 14px}label{display:block;margin:10px 0 4px;font-size:14px;color:#c4cad8}input,textarea{width:100%;background:#0f1218;color:#e6e9ef;border:1px solid #333b4d;border-radius:8px;padding:10px;font:inherit}button,a.btn{display:inline-block;background:#1db954;color:#06210f;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;text-decoration:none;margin-top:12px}button.sec,a.sec{background:#2a3142;color:#e6e9ef}.steps{list-style:none;padding:0;margin:0}.steps li{margin:6px 0}li{margin:6px 0}details{margin-top:12px}summary{cursor:pointer;color:#7ab8ff}code.copy{display:inline-block;margin:6px 0;padding:6px 8px;user-select:all}a{color:#7ab8ff}code{background:#0f1218;border-radius:4px;padding:1px 5px;word-break:break-all}";
+const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0f1218;color:#e6e9ef;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:22px;margin:8px 0 16px}h2{font-size:17px;margin:0 0 8px}section{background:#181c25;border:1px solid #262c39;border-radius:12px;padding:14px 16px;margin:0 0 14px}p{margin:6px 0}ol,ul{margin:6px 0;padding-left:22px}.muted{color:#9aa3b5;font-size:14px}.ok{color:#4ade80}.bad{color:#f59e0b}.err{background:#3a1b1b;border:1px solid #7a2b2b;border-radius:8px;padding:10px 12px;margin:0 0 14px}.good{background:#14301f;border:1px solid #226b3c;border-radius:8px;padding:10px 12px;margin:0 0 14px}label{display:block;margin:10px 0 4px;font-size:14px;color:#c4cad8}input,textarea{width:100%;background:#0f1218;color:#e6e9ef;border:1px solid #333b4d;border-radius:8px;padding:10px;font:inherit}button,a.btn{display:inline-block;background:#1db954;color:#06210f;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;text-decoration:none;margin-top:12px}button.sec,a.sec{background:#2a3142;color:#e6e9ef}.steps{list-style:none;padding:0;margin:0}.steps li{margin:6px 0}li{margin:6px 0}details{margin-top:12px}summary{cursor:pointer;color:#7ab8ff}pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:#9aa3b5}code.copy{display:inline-block;margin:6px 0;padding:6px 8px;user-select:all}a{color:#7ab8ff}code{background:#0f1218;border-radius:4px;padding:1px 5px;word-break:break-all}";
 
 fn mark(o: &mut String, done: Option<bool>, text: &str) {
     let (class, sign) = match done {
@@ -549,7 +551,11 @@ pub fn render(v: &View) -> String {
     let e = html_escape;
     let csrf = e(&v.csrf);
     let mut o = String::new();
-    o.push_str("<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content=dark><title>Spotify для Джарвиса</title><style>");
+    o.push_str("<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content=dark>");
+    if matches!(v.stage, Stage::Running(_)) {
+        o.push_str("<meta http-equiv=refresh content=2>");
+    }
+    o.push_str("<title>Spotify для Джарвиса</title><style>");
     o.push_str(CSS);
     o.push_str("</style></head><body><main><h1>Spotify для Джарвиса</h1>");
     match &v.flash {
@@ -575,15 +581,35 @@ pub fn render(v: &View) -> String {
     o.push_str("</ul></section>");
 
     match v.player {
-        Player::Missing => o.push_str(&format!(
-            "<section><h2>Поставьте Soloist</h2><p>Это плеер Spotify, который играет на самой колонке. Плагин им управляет, без него музыки не будет.</p><ol>\
-<li>Получите ключ Soloist: <a href=\"{SOLOIST_KEY}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard/soloist</a>. Нужен Premium.</li>\
-<li>Установите на колонку пакет <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a>: раздел <b>Standalone (install.sh)</b>. Понадобится компьютер с <code>adb</code> и 35 МБ свободного места на колонке. Установщик спросит ключ из первого шага. Вариант через YAM плагин пока не видит.</li>\
-<li>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку.</li></ol>\
-<a class=\"btn sec\" href=\"/\">Проверить снова</a><p class=muted>Ключи и вход ниже можно сделать уже сейчас.</p></section>"
-        )),
+        Player::Missing | Player::LoggedOut | Player::Unknown if matches!(v.stage, Stage::Running(_)) => {
+            if let Stage::Running(what) = &v.stage {
+                o.push_str(&format!("<section><h2>Ставлю Soloist</h2><p class=ok>{}…</p><p class=muted>Страница обновляется сама. Колонку не выключайте.</p></section>", e(what)));
+            }
+        }
+        Player::Missing if v.stage == Stage::Done => o.push_str("<section><h2>Soloist установлен</h2><p>Жду, пока он запустится.</p><a class=\"btn sec\" href=\"/\">Проверить снова</a></section>"),
+        Player::Missing => {
+            o.push_str("<section><h2>Поставьте Soloist</h2><p>Это плеер Spotify, который играет на самой колонке. Плагин им управляет, без него музыки не будет.</p>");
+            if let Stage::Failed(why, log) = &v.stage {
+                o.push_str(&format!("<div class=err>Не получилось: {}.</div>", e(why)));
+                if !log.is_empty() {
+                    o.push_str(&format!("<details><summary>Что написал установщик</summary><pre>{}</pre></details>", e(log)));
+                }
+            }
+            o.push_str(&format!(
+                "<ol><li>Откройте <a href=\"{SOLOIST_KEY}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard/soloist</a>, войдите своим аккаунтом с Premium и создайте ключ.</li>\
+<li>Вставьте ключ сюда и нажмите кнопку. Колонка всё сделает сама за пару минут.</li></ol>\
+<form method=post action=\"/soloist\"><input type=hidden name=csrf value=\"{csrf}\"><label for=key>Ключ Soloist, обычно начинается с spak_</label><input id=key name=key type=password autocomplete=off maxlength=200 required><label for=name>Как назвать колонку в Spotify</label><input id=name name=name value=\"Джарвис\" maxlength=40><button type=submit>Установить Soloist</button></form>\
+<details><summary>Что именно будет установлено</summary><p>Пакет <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a> с GitHub: внутри официальный плеер Spotify и мост к кнопкам колонки. Это сторонний проект, не часть плагина и YaJarvis. Он займёт около 35 МБ, добавится в автозапуск, и музыку из Spotify сможет включать ещё и Алиса. Если Spotify из вашей сети недоступен, установщик включит свой прокси.</p></details></section>"
+            ));
+        }
         Player::LoggedOut => o.push_str("<section><h2>Подключите колонку</h2><p>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку. Это нужно один раз.</p><a class=\"btn sec\" href=\"/\">Проверить снова</a></section>"),
         Player::Ready | Player::Unknown => {}
+    }
+
+    if matches!(v.stage, Stage::Running(_)) {
+        // Страница сама обновляется: поля ввода ниже сбрасывались бы на полуслове.
+        o.push_str("</main></body></html>");
+        return o;
     }
 
     let paste = |o: &mut String| {
@@ -655,6 +681,8 @@ pub struct Login {
     name: Mutex<Option<(Result<String, ()>, Instant)>>,
     /// Видит ли плагин Soloist: без него вход удастся, а музыка не заиграет.
     player: Mutex<Player>,
+    /// Установка Soloist по кнопке мастера.
+    setup: Setup,
     /// Сообщение для следующего показа страницы: после возврата из Spotify адрес с кодом убираем.
     flash: Mutex<Option<Flash>>,
     on_change: OnChange,
@@ -671,6 +699,7 @@ impl Login {
             sessions: Mutex::new(Sessions::default()),
             name: Mutex::new(None),
             player: Mutex::new(Player::Unknown),
+            setup: Setup::new(Default::default()),
             flash: Mutex::new(None),
             on_change,
         }
@@ -740,7 +769,7 @@ impl Login {
                 paste: authorize_url(&keys.client_id, REDIRECT_URI, &state),
             }
         });
-        let v = View { csrf: self.csrf.clone(), flash, logged, own_app: sources.client_id == Source::Page, sources, links, player: *self.player.lock().unwrap() };
+        let v = View { csrf: self.csrf.clone(), flash, logged, own_app: sources.client_id == Source::Page, sources, links, player: *self.player.lock().unwrap(), stage: self.setup.stage() };
         Response { status: 200, body: render(&v), cookie, location: None }
     }
 
@@ -762,7 +791,7 @@ impl Login {
                 Response { status: 303, body: String::new(), cookie: None, location: Some("/".into()) }
             }
             ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None, location: None },
-            ("POST", "/creds" | "/code" | "/logout") => {
+            ("POST", "/creds" | "/code" | "/logout" | "/soloist") => {
                 // Форма должна прийти с этой же страницы.
                 let host = req.header("host").unwrap_or("");
                 if !origin_ok(host, req.header("origin"), req.header("referer")) {
@@ -774,12 +803,18 @@ impl Login {
                 }
                 let flash = match req.path.as_str() {
                     "/creds" => self.save_creds(&form).await,
+                    "/soloist" => {
+                        let flash = self.install(&form);
+                        *self.flash.lock().unwrap() = Some(flash);
+                        // Дальше страница обновляется сама: повторять отправку формы ей нельзя.
+                        return Response { status: 303, body: String::new(), cookie: None, location: Some("/".into()) };
+                    }
                     "/code" => self.exchange(form_get(&form, "url"), REDIRECT_URI, now, sid.as_deref()).await,
                     _ => self.logout(),
                 };
                 self.page(flash, now, sid.as_deref(), host)
             }
-            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout") => Response::plain(405, "Метод не поддерживается."),
+            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout" | "/soloist") => Response::plain(405, "Метод не поддерживается."),
             _ => Response::plain(404, "Страница не найдена."),
         }
     }
@@ -893,6 +928,25 @@ impl Login {
                 if left { "Вышли. Остался вход из настроек Soloist: его плагин не удаляет." } else { "Вышли из Spotify." }.into()
             }
             _ => "Неизвестное действие.".into(),
+        }
+    }
+
+    /// Подменить источник пакета Soloist (тесты).
+    pub fn with_setup(mut self, setup: Setup) -> Login {
+        self.setup = setup;
+        self
+    }
+
+    /// Кнопка «Установить Soloist».
+    fn install(&self, form: &[(String, String)]) -> Flash {
+        let (keys, _) = self.keys_now();
+        let app = keys.can_search().then(|| (keys.client_id.clone(), keys.client_secret.clone()));
+        match Order::new(form_get(form, "key"), form_get(form, "name"), app) {
+            Ok(order) => {
+                self.setup.start(order);
+                Flash::None
+            }
+            Err(e) => Flash::Err(e.into()),
         }
     }
 
@@ -1156,7 +1210,7 @@ mod tests {
             bridge: authorize_url("abcd1234clientid", BRIDGE_URI, "st\"<1.192.168.1.50:8899"),
             paste: authorize_url("abcd1234clientid", REDIRECT_URI, "st"),
         });
-        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player })
+        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player, stage: Stage::Idle })
     }
 
     #[test]
@@ -1167,6 +1221,15 @@ mod tests {
         }
         assert!(!h.contains("Войти через Spotify"), "вход показываем, когда есть ключи");
         assert!(!h.contains("<b>x</b>"), "сообщения экранируются");
+    }
+
+    #[test]
+    fn installing_page_refreshes_and_has_no_fields() {
+        let v = |stage| View { csrf: "c".into(), flash: Flash::None, logged: None, own_app: false, sources: Sources::default(), links: None, player: Player::Missing, stage };
+        let h = render(&v(Stage::Running("Скачиваю: 40%".into())));
+        assert!(h.contains("http-equiv=refresh") && h.contains("Скачиваю: 40%") && !h.contains("<input"));
+        let h = render(&v(Stage::Failed("мало <места>".into(), "лог <b>".into())));
+        assert!(h.contains("мало &lt;места&gt;") && h.contains("лог &lt;b&gt;") && h.contains("action=\"/soloist\"") && !h.contains("http-equiv=refresh"));
     }
 
     #[test]
