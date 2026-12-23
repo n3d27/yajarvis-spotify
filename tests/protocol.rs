@@ -148,8 +148,8 @@ mod harness {
 
 use std::time::Duration;
 
-const NO_KEYS: &str = "Spotify не ответил: нет ключей.";
-const SOLOIST_DOWN: &str = "Spotify не отвечает: Soloist не запущен или не установлен.";
+const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
+const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите эту колонку в списке устройств — один раз, дальше колонка войдёт сама.";
 const LIKED: &str = "spotify:user:fake:collection";
 
@@ -609,11 +609,8 @@ fn settings_json_is_valid_manifest() {
     }
     assert_eq!(m["api"], 1);
     assert_eq!(m["provides"], serde_json::json!(["music", "commands"]));
-    // Вход и ключи — кнопками карточки; отдельная страница входа по желанию.
-    let keys: Vec<&str> = m["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
-    assert_eq!(keys, ["login_page"]);
-    assert_eq!(m["settings"][0]["type"], "bool");
-    assert_eq!(m["settings"][0]["default"], false);
+    // Настраивать нечего: вход и ключи — в мастере, который открывает кнопка карточки.
+    assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], "0.3.4");

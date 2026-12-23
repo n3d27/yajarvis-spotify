@@ -2,7 +2,7 @@
 
 use crate::keys::{self, Keys};
 use crate::library::{self, Api, LIKED_ID};
-use crate::login::{self, Login, OnChange};
+use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
 use crate::relay;
@@ -25,6 +25,8 @@ const PLAY_REACH_BUDGET: Duration = Duration::from_millis(1100);
 const STATE_BUDGET: Duration = Duration::from_millis(1500);
 const TRANSPORT_BUDGET: Duration = Duration::from_secs(5);
 const LIKE_BUDGET: Duration = Duration::from_secs(20);
+/// Как часто мастер входа проверяет, появился ли Soloist.
+const PLAYER_WATCH: Duration = Duration::from_secs(4);
 const LIBRARY_BUDGET: Duration = Duration::from_secs(20);
 /// Медиатека из кэша, если она не старше этого; кнопка «Обновить» кэш не берёт.
 const LIBRARY_FRESH: Duration = Duration::from_secs(300);
@@ -53,9 +55,9 @@ const DUCK_FRESH: Duration = Duration::from_millis(900);
 /// Столько ждём приглушения, если `pause` пришла раньше него; заодно музыка успевает стихнуть.
 const PAUSE_SETTLE: Duration = Duration::from_millis(250);
 const DUCKED_NOT_PAUSED: &str = "Spotify приглушён, пауза не нужна.";
-const NO_KEYS: &str = "Spotify не ответил: нет ключей.";
+const NO_KEYS: &str = "Сначала войдите в Spotify: в панели откройте Настройки, Плагины, Spotify.";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
-const SOLOIST_DOWN: &str = "Spotify не отвечает: Soloist не запущен или не установлен.";
+const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
 const LOGGED_OUT_TAIL: &str = " — один раз, дальше колонка войдёт сама.";
 const UNKNOWN: &str = "Spotify: неизвестная команда.";
@@ -883,10 +885,6 @@ fn normalize(text: &str) -> String {
     n.strip_prefix("джарвис ").map(str::to_string).unwrap_or(n)
 }
 
-fn flag(settings: &Map<String, Value>, key: &str, default: bool) -> bool {
-    settings.get(key).and_then(Value::as_bool).unwrap_or(default)
-}
-
 /// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через env.
 fn relay_setup(settings: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>)> {
     let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
@@ -902,7 +900,8 @@ pub struct SpotifyPlugin {
     relay: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    names: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// До какого времени открыт мастер входа.
+    login_until: Arc<Mutex<Instant>>,
 }
 
 impl SpotifyPlugin {
@@ -935,7 +934,7 @@ impl SpotifyPlugin {
             web::reset_tokens();
         });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None), names: Mutex::new(None) };
+        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None), login_until: Arc::new(Mutex::new(Instant::now())) };
         p.apply(settings, true);
         p
     }
@@ -957,7 +956,6 @@ impl SpotifyPlugin {
             st.ctx = ctx.clone();
             ctx
         };
-        self.apply_login_page(flag(settings, "login_page", false));
         if announce {
             let keys_ok = ctx.keys.can_search();
             let soloist = ctx.soloist.clone();
@@ -977,77 +975,39 @@ impl SpotifyPlugin {
     }
 
     /// Включает или выключает страницу входа. Занятый порт не мешает плагину работать.
-    /// Короткий адрес для входа из карточки. Если страница входа выключена, порт открыт
-    /// только на время входа и только для этого адреса.
-    fn open_short_link(&self) {
-        let ip = login::pick_lan_ip(&login::interfaces());
+    /// Открывает мастер входа на час и возвращает его адрес. Повторное нажатие продлевает срок.
+    fn open_login(&self) -> Option<String> {
+        let until = Instant::now() + login::OPEN_FOR;
         let mut server = self.server.lock().unwrap();
+        *self.login_until.lock().unwrap() = until;
         if server.as_ref().is_none_or(|h| h.is_finished()) {
             let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
-            match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
-                Ok((_, h)) => {
-                    let (stop, login) = (h.abort_handle(), self.login.clone());
-                    tokio::spawn(async move {
-                        // Закрываем, когда ссылка устарела, если страницу входа за это время не включили.
-                        loop {
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                            if login.page_is_open() {
-                                return;
-                            }
-                            if login.go_target(Instant::now()).is_none() {
-                                stop.abort();
-                                return;
-                            }
-                        }
-                    });
-                    self.login.set_page(false);
-                    *server = Some(h);
-                }
+            let handle = match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
+                Ok((_, h)) => h,
                 Err(e) => {
-                    eprintln!("spotify-плагин: короткий адрес входа не открылся: {e}");
-                    self.login.set_short(None);
-                    return;
+                    eprintln!("spotify-плагин: страница входа не открылась: {e}");
+                    return None;
                 }
-            }
-        }
-        self.login.set_short(ip.map(|ip| format!("http://{ip}:{}/go", login::PORT)));
-    }
-
-    fn apply_login_page(&self, want: bool) {
-        self.login.set_page(want);
-        let mut server = self.server.lock().unwrap();
-        if !want {
-            if let Some(h) = server.take() {
-                h.abort();
-            }
-            if let Some(h) = self.names.lock().unwrap().take() {
-                h.abort();
-            }
-            return;
-        }
-        if server.as_ref().is_some_and(|h| !h.is_finished()) {
-            return;
-        }
-        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
-        match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
-            Ok((_, h)) => {
-                *server = Some(h);
-                // Имя пользователя для страницы: в фоне, раз в 10 минут; `GET /` в Spotify не ходит.
-                let lg = self.login.clone();
-                let n = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                        lg.refresh_name().await;
-                        tokio::time::sleep(login::NAME_REFRESH).await;
-                    }
-                });
-                if let Some(old) = self.names.lock().unwrap().replace(n) {
-                    old.abort();
+            };
+            let (stop, until, login, state) = (handle.abort_handle(), self.login_until.clone(), self.login.clone(), self.state.clone());
+            tokio::spawn(async move {
+                login.refresh_name().await;
+                // Пока мастер открыт, следим за Soloist: человек ставит его прямо сейчас.
+                while Instant::now() < *until.lock().unwrap() {
+                    let soloist = state.lock().unwrap().ctx.soloist.clone();
+                    login.set_player(match soloist.reach().await {
+                        Reach::Up(_) => Player::Ready,
+                        Reach::Down => Player::Missing,
+                        Reach::LoggedOut => Player::LoggedOut,
+                    });
+                    tokio::time::sleep(PLAYER_WATCH).await;
                 }
-                eprintln!("{}", login::startup_line(login::pick_lan_ip(&login::interfaces()), login::PORT));
-            }
-            Err(e) => eprintln!("spotify-плагин: страница входа не запустилась: {e}"),
+                stop.abort();
+            });
+            *server = Some(handle);
         }
+        let host = login::pick_lan_ip(&login::interfaces()).map_or("<ip колонки>".to_string(), |ip| ip.to_string());
+        Some(format!("http://{host}:{}", login::PORT))
     }
 }
 
@@ -1056,17 +1016,21 @@ impl Plugin for SpotifyPlugin {
         let method = method.to_string();
         let sh = self.shared();
         let login = self.login.clone();
-        if method == "panel.action" && params.get("action").and_then(Value::as_str) == Some("login") {
-            self.open_short_link();
-        }
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+        let url = if method == "panel.action" && action == "login" { self.open_login() } else { None };
         Box::pin(async move {
             match method.as_str() {
-                // Кнопки карточки плагина в панели. Значения полей в журнал не пишем.
+                // Кнопки карточки плагина в панели.
                 "panel.action" => {
-                    let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
-                    let act = login.card_action(get("action"), get("step"), get("value"), Instant::now());
-                    let late = json!({"message": "Spotify не ответил вовремя. Попробуйте ещё раз."});
-                    Ok(tokio::time::timeout(LIBRARY_BUDGET, act).await.unwrap_or(late))
+                    if action == "status" {
+                        login.set_player(match sh.ctx.soloist.reach().await {
+                            Reach::Up(_) => Player::Ready,
+                            Reach::Down => Player::Missing,
+                            Reach::LoggedOut => Player::LoggedOut,
+                        });
+                    }
+                    let act = tokio::time::timeout(LIBRARY_BUDGET, login.card_action(&action, url.as_deref())).await;
+                    Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
                 "music" => Ok(sh.music(&params).await),
                 "volume" => {
@@ -1096,9 +1060,6 @@ impl Plugin for SpotifyPlugin {
             h.abort();
         }
         if let Some(h) = self.server.lock().unwrap().take() {
-            h.abort();
-        }
-        if let Some(h) = self.names.lock().unwrap().take() {
             h.abort();
         }
     }

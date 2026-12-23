@@ -302,6 +302,17 @@ async fn user_call(keys: &Keys, base: &Base, store_path: &Path, method: &'static
     Err("spotify: HTTP 401".into())
 }
 
+/// Подходят ли ключи приложения. `Err` — Spotify не ответил, и это не значит, что они неверны.
+pub async fn check_app(base: &Base, keys: &Keys) -> Result<bool, String> {
+    let (url, auth) = (format!("{}/api/token", base.accounts), basic_auth(&keys.client_id, &keys.client_secret));
+    let r = blocking(move || http("POST", &url, &auth, Some(&[("grant_type", "client_credentials")]))).await??;
+    match r.status {
+        200..=299 => Ok(true),
+        400 | 401 => Ok(false),
+        n => Err(format!("HTTP {n}")),
+    }
+}
+
 /// JSON по пользовательскому токену. Ошибка — код HTTP (0 — нет связи) и причина.
 pub async fn user_get(keys: &Keys, base: &Base, store_path: &Path, url: String) -> Result<Value, (u16, String)> {
     let r = user_call(keys, base, store_path, "GET", url).await.map_err(|e| (0, e))?;

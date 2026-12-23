@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Spotify для Джарвиса</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f1218;color:#e6e9ef;font:17px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:460px;padding:24px}a{color:#1db954}</style>
+</head>
+<body>
+<main id="m">Возвращаю на колонку…</main>
+<script>
+// Spotify разрешает вернуться только на https-адрес или 127.0.0.1, а колонка живёт на http в домашней сети.
+// Эта страница перекидывает браузер обратно: адрес колонки она берёт из state. Сама ничего не хранит и никуда не шлёт.
+(function () {
+  var q = new URLSearchParams(location.search), state = q.get("state") || "", host = state.slice(state.indexOf(".") + 1);
+  var octet = "(25[0-5]|2[0-4]\\d|1?\\d?\\d)", home = new RegExp("^(10\\." + octet + "|192\\.168|172\\.(1[6-9]|2\\d|3[01]))\\." + octet + "\\." + octet + ":8899$");
+  var ok = state.indexOf(".") > 0 && (home.test(host) || /^[a-z0-9-]{1,63}\.local:8899$/i.test(host));
+  var m = document.getElementById("m");
+  history.replaceState(null, "", location.pathname);
+  if (!ok) { m.textContent = "Эту страницу открывает сам вход в Spotify. Начните с панели Джарвиса: Настройки → Плагины → Spotify → «Войти в Spotify»."; return; }
+  var out = new URLSearchParams();
+  ["code", "error", "state"].forEach(function (k) { if (q.get(k)) out.set(k, q.get(k)); });
+  var url = "http://" + host + "/callback?" + out;
+  var a = document.createElement("a"); a.href = url; a.textContent = "нажмите сюда";
+  m.textContent = "Возвращаю на колонку… Если ничего не происходит, "; m.appendChild(a); m.append(". Браузер должен быть в той же домашней сети.");
+  location.replace(url);
+})();
+</script>
+</body>
+</html>

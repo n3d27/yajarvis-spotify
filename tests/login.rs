@@ -12,6 +12,8 @@ use tokio::net::TcpStream;
 
 const ID: &str = "testclientid42";
 const SECRET: &str = "SECRETVALUE9876xyz";
+/// `ID:SECRET` в Basic: другие ключи заглушка Spotify не принимает.
+const GOOD_AUTH: &str = "dGVzdGNsaWVudGlkNDI6U0VDUkVUVkFMVUU5ODc2eHl6";
 
 struct Fixture {
     addr: SocketAddr,
@@ -32,9 +34,10 @@ async fn start(tag: &str, settings: Value) -> Fixture {
     let mut s: Map<String, Value> = settings.as_object().unwrap().clone();
     // Папка Soloist без spotify_api.conf: ключи только из настроек и со страницы.
     s.insert("soloist_dir".into(), dir.join("no-soloist").display().to_string().into());
+    let base = stub_spotify(Arc::new(std::sync::Mutex::new(Vec::new()))).await;
     let changes = Arc::new(AtomicUsize::new(0));
     let c = changes.clone();
-    let login = Arc::new(Login::new(dir.clone(), s, Base::default(), Box::new(move |_| {
+    let login = Arc::new(Login::new(dir.clone(), s, base, Box::new(move |_| {
         c.fetch_add(1, Ordering::SeqCst);
     })));
     let l = login::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -71,45 +74,13 @@ fn sid_of(resp: &str) -> String {
     resp.split("Set-Cookie: sid=").nth(1).expect("Set-Cookie").split(';').next().unwrap().to_string()
 }
 
+/// `state` входа без приписанного адреса колонки.
 fn state_of(resp: &str) -> String {
-    resp.split("&amp;state=").nth(1).unwrap().split('"').next().unwrap().to_string()
+    resp.split("&amp;state=").nth(1).expect("ссылка входа").split(['"', '.']).next().unwrap().to_string()
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn get_root_shows_authorize_link_and_no_secrets() {
-    let f = start("get", json!({"client_id": ID, "client_secret": SECRET})).await;
-    let r = raw(f.addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
-    assert!(r.contains("Cache-Control: no-store"));
-    assert!(r.contains("https://accounts.spotify.com/authorize?client_id=testclientid42&amp;response_type=code"));
-    assert!(r.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"));
-    assert!(r.contains("show_dialog=true"));
-    assert!(r.contains("&amp;state="));
-    assert!(r.contains("Spotify: вход не выполнен"));
-    assert!(r.contains("Ключи приложения: <span class=ok>заданы"));
-    assert!(r.contains("1. Ключи приложения Spotify") && r.contains("2. Вход") && r.contains("3. Вставьте адрес"));
-    assert!(!r.contains(SECRET), "secret leaked");
-    assert!(r.contains("SECR…"), "masked secret");
-    // GET без побочных эффектов: ничего не записано, кэши не трогали.
-    assert_eq!(f.changes.load(Ordering::SeqCst), 0);
-    assert!(!f.dir.join("creds.json").exists() && !f.dir.join("token.json").exists());
-    assert!(r.contains("; HttpOnly; SameSite=Strict; Path=/"));
-    // Тот же браузер (cookie) получает тот же state; другой браузер — другой.
-    let sid = sid_of(&r);
-    let same = raw(f.addr, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\nCookie: sid={sid}\r\n\r\n").as_bytes()).await;
-    assert_eq!(state_of(&r), state_of(&same));
-    assert_eq!(sid_of(&same), sid);
-    let other = raw(f.addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-    assert_ne!(state_of(&r), state_of(&other));
-    assert_ne!(sid_of(&other), sid);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn without_keys_there_is_no_authorize_link() {
-    let f = start("nokeys", json!({})).await;
-    let r = raw(f.addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-    assert!(r.contains("Ключи приложения: <span class=bad>не заданы"));
-    assert!(!r.contains("accounts.spotify.com/authorize?"));
+fn get(path: &str, sid: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8899\r\nCookie: sid={sid}\r\n\r\n").into_bytes()
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -124,26 +95,6 @@ async fn post_without_valid_csrf_is_rejected() {
     }
     assert!(!f.dir.join("creds.json").exists());
     assert_eq!(f.changes.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn saving_keys_then_logout() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = start("save", json!({})).await;
-    let csrf = f.login.csrf().to_string();
-    let r = raw(f.addr, &post("/creds", &format!("csrf={csrf}&client_id={ID}&client_secret={SECRET}"))).await;
-    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    assert!(r.contains("Ключи сохранены"));
-    assert!(!r.contains(SECRET));
-    assert!(r.contains("authorize?client_id=testclientid42"));
-    let mode = std::fs::metadata(f.dir.join("creds.json")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    assert_eq!(f.changes.load(Ordering::SeqCst), 1);
-    // Выход удаляет сохранённое.
-    let r = raw(f.addr, &post("/logout", &format!("csrf={csrf}"))).await;
-    assert!(r.contains("удалены"));
-    assert!(!f.dir.join("creds.json").exists());
-    assert_eq!(f.changes.load(Ordering::SeqCst), 2);
 }
 
 fn enc_url(code: &str, st: &str) -> String {
@@ -180,7 +131,7 @@ async fn bad_pasted_input_is_explained_without_echo() {
 async fn host_and_origin_are_enforced() {
     let f = start("rebind", json!({"client_id": ID})).await;
     let csrf = f.login.csrf().to_string();
-    let body = format!("csrf={csrf}&client_id=other");
+    let body = format!("csrf={csrf}&client_id={ID}&client_secret={SECRET}");
     // Чужое имя хоста: ни GET, ни POST.
     let r = raw(f.addr, b"GET / HTTP/1.1\r\nHost: evil.example:8899\r\n\r\n").await;
     assert!(r.starts_with("HTTP/1.1 403"), "{r}");
@@ -261,7 +212,12 @@ async fn stub_spotify(log: Arc<std::sync::Mutex<Vec<String>>>) -> Base {
                 }
                 let req = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let body = if req.starts_with("POST /api/token") {
-                    if req.contains("code=GOODCODE12345") {
+                    let app = req.contains("grant_type=client_credentials");
+                    if app && !req.contains(GOOD_AUTH) {
+                        "{\"error\":\"invalid_client\"}"
+                    } else if app {
+                        r#"{"access_token":"app","expires_in":3600}"#
+                    } else if req.contains("code=GOODCODE12345") || req.contains("refresh_token=REFRESH-NEW") {
                         r#"{"access_token":"acc","expires_in":3600,"refresh_token":"REFRESH-NEW"}"#
                     } else {
                         "{\"error\":\"invalid_grant\"}"
@@ -269,7 +225,7 @@ async fn stub_spotify(log: Arc<std::sync::Mutex<Vec<String>>>) -> Base {
                 } else {
                     r#"{"id":"u1","display_name":"Аня"}"#
                 };
-                let status = if body.contains("invalid_grant") { "400 Bad Request" } else { "200 OK" };
+                let status = if body.contains("invalid_") { "400 Bad Request" } else { "200 OK" };
                 log.lock().unwrap().push(req);
                 let _ = s
                     .write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
@@ -278,58 +234,6 @@ async fn stub_spotify(log: Arc<std::sync::Mutex<Vec<String>>>) -> Base {
         }
     });
     Base { accounts: format!("http://127.0.0.1:{port}"), api: format!("http://127.0.0.1:{port}") }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn full_login_flow_against_stub_spotify() {
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let base = stub_spotify(log.clone()).await;
-    let dir = tmpdir("flow");
-    let mut s = Map::new();
-    s.insert("client_id".into(), ID.into());
-    s.insert("client_secret".into(), SECRET.into());
-    s.insert("soloist_dir".into(), dir.join("none").display().to_string().into());
-    let login = Arc::new(Login::new(dir.clone(), s, base, Box::new(|_| {})));
-    let (addr, _h) = login::serve(login.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
-    let csrf = login.csrf().to_string();
-
-    let page = raw(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-    let (state, sid) = (state_of(&page), sid_of(&page));
-    let cb = |code: &str, st: &str| format!("csrf={csrf}&url={}", enc_url(code, st));
-    let post = |path: &str, body: &str| post_c(path, body, &sid);
-
-    // Плохой код: Spotify отвечает invalid_grant, токен не сохраняется, state остаётся.
-    let r = raw(addr, &post("/code", &cb("BADCODE123456", &state))).await;
-    assert!(r.contains("не принял код"), "{r}");
-    assert!(!dir.join("token.json").exists());
-
-    // Хороший код.
-    let r = raw(addr, &post("/code", &cb("GOODCODE12345", &state))).await;
-    assert!(r.contains("Готово! Вход выполнен как Аня"), "{r}");
-    assert!(!r.contains("REFRESH-NEW") && !r.contains("GOODCODE12345") && !r.contains(SECRET));
-    let tok: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("token.json")).unwrap()).unwrap();
-    assert_eq!(tok["page_token"], "REFRESH-NEW");
-    {
-        let l = log.lock().unwrap();
-        let ex = l.iter().find(|r| r.contains("GOODCODE12345")).unwrap();
-        assert!(ex.contains("grant_type=authorization_code"));
-        assert!(ex.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"));
-        assert!(ex.to_lowercase().contains("authorization: basic "));
-    }
-    // Состояние одноразовое.
-    let r = raw(addr, &post("/code", &cb("GOODCODE12345", &state))).await;
-    assert!(r.contains("Вход устарел"), "{r}");
-    assert!(!r.contains("Готово! Вход выполнен как"));
-
-    // Статус на главной: токен есть — имя берётся из /v1/me.
-    let page = raw(addr, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\nCookie: sid={sid}\r\n\r\n").as_bytes()).await;
-    assert!(page.contains("Spotify: вход выполнен (Аня)"), "{page}");
-    assert!(page.contains("Refresh token: — эта страница"));
-
-    // Выйти.
-    let r = raw(addr, &post("/logout", &format!("csrf={csrf}"))).await;
-    assert!(r.contains("Spotify: вход не выполнен"));
-    assert!(!dir.join("token.json").exists());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -346,7 +250,7 @@ async fn get_makes_no_outbound_calls() {
     let (addr, _h) = login::serve(login.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
     for _ in 0..5 {
         let r = raw(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-        assert!(r.contains("Spotify: вход выполнен</b>"), "{r}");
+        assert!(r.contains("Вход в Spotify</li>") && r.contains("Готово"), "{r}");
     }
     assert!(log.lock().unwrap().is_empty(), "GET must not call Spotify: {:?}", log.lock().unwrap());
     // Фоновая проверка: одна попытка; неудача кэшируется, страницы по-прежнему без запросов.
@@ -355,65 +259,92 @@ async fn get_makes_no_outbound_calls() {
     assert!(calls >= 1);
     for _ in 0..3 {
         let r = raw(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-        assert!(r.contains("проверить вход не удалось"), "{r}");
+        assert!(r.contains("Spotify его не подтвердил"), "{r}");
     }
     assert_eq!(log.lock().unwrap().len(), calls);
 }
 
-/// Вход из карточки плагина: ключи по шагам, ссылка, вставленный адрес, статус и выход.
+
+/// Человек с аккаунтом и Premium, но без приложения, ключей и Soloist: от пустой колонки до «Готово».
 #[tokio::test(flavor = "current_thread")]
-async fn card_login_goes_step_by_step() {
-    use std::time::Instant;
-    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let base = stub_spotify(log).await;
-    let dir = tmpdir("card");
-    let mut s: Map<String, Value> = Map::new();
-    s.insert("soloist_dir".into(), dir.join("no-soloist").display().to_string().into());
-    let l = Login::new(dir, s, base, Box::new(|_| {}));
-    let act = async |a: &str, step: &str, v: &str| l.card_action(a, step, v, Instant::now()).await;
+async fn newcomer_goes_from_nothing_to_done_without_copying_addresses() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = start("newcomer", json!({})).await;
+    f.login.set_player(login::Player::Missing);
+    let csrf = f.login.csrf().to_string();
+    let r = raw(f.addr, &get("/", "")).await;
+    assert!(r.contains("Поставьте Soloist") && r.contains("Create app") && r.contains(login::BRIDGE_URI), "{r}");
+    assert!(!r.contains("accounts.spotify.com/authorize"));
 
-    assert!(act("status", "", "").await["message"].as_str().unwrap().contains("не выполнен"));
-    assert_eq!(act("login", "", "").await["prompt"]["step"], "client_id");
-    let r = act("login", "client_id", ID).await;
-    assert_eq!((r["prompt"]["step"].clone(), r["prompt"]["type"].clone()), (json!("client_secret"), json!("password")));
-    let r = act("login", "client_secret", SECRET).await;
-    let m = r["message"].as_str().unwrap().to_string();
-    assert_eq!(r["prompt"]["step"], "url");
-    // Без короткого адреса остаётся полная ссылка. Ядро не пропускает сообщения длиннее 500 знаков.
-    assert!(!m.contains(SECRET) && m.contains("accounts.spotify.com/authorize"), "{m}");
-    assert!(m.chars().count() <= 500, "{}", m.chars().count());
-    assert!(r["prompt"]["label"].as_str().unwrap().chars().count() <= 120);
+    // Опечатки в ключах видны сразу, ничего не сохраняется.
+    for (id, secret, why) in [(ID, "", "Заполните оба"), (ID, ID, "одно и то же"), ("не+ключ", SECRET, "не похоже"), (ID, "WRONGSECRET", "не принял эти ключи")] {
+        let r = raw(f.addr, &post("/creds", &format!("csrf={csrf}&client_id={id}&client_secret={secret}"))).await;
+        assert!(r.contains(why), "{why}: {r}");
+        assert!(!f.dir.join("creds.json").exists());
+    }
+    let r = raw(f.addr, &post("/creds", &format!("csrf={csrf}&client_id={ID}&client_secret={SECRET}"))).await;
+    assert!(r.contains("Ключи подошли") && !r.contains(SECRET), "{r}");
+    assert_eq!(std::fs::metadata(f.dir.join("creds.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    // Кнопка входа сразу с возвратом на эту колонку; вставлять ничего не просим.
+    assert!(r.contains("redirect_uri=https%3A%2F%2Fn3d27.github.io") && r.contains(".127.0.0.1%3A8899\"") && !r.contains("action=\"/code\""), "{r}");
+    let (sid, state) = (sid_of(&r), state_of(&r));
 
-    // С коротким адресом длинной ссылки в карточке нет, а сам адрес ведёт на неё.
-    l.set_short(Some("http://192.168.1.50:8899/go".into()));
-    let m = act("login", "", "").await["message"].as_str().unwrap().to_string();
-    assert!(m.contains("http://192.168.1.50:8899/go") && !m.contains("accounts.spotify.com") && m.chars().count() < 260, "{m}");
-    let m = l.go_target(Instant::now()).unwrap();
-    assert!(m.starts_with("https://accounts.spotify.com/authorize"), "{m}");
-    assert!(l.go_target(Instant::now() + std::time::Duration::from_secs(3600)).is_none(), "ссылка устаревает");
+    // Возврат в чужом браузере не срабатывает.
+    let back = format!("/callback?code=GOODCODE12345&state={state}.127.0.0.1%3A8899");
+    raw(f.addr, &get(&back, "другой")).await;
+    assert!(raw(f.addr, &get("/", "")).await.contains("Вход устарел"));
+    assert!(!f.dir.join("token.json").exists());
 
-    let bad = act("login", "url", "http://127.0.0.1:8888/callback?code=GOOD&state=чужой").await;
-    assert_eq!(bad["prompt"]["step"], "url", "{bad}");
-    let state = m.rsplit("state=").next().unwrap().to_string();
-    let ok = act("login", "url", &format!("http://127.0.0.1:8888/callback?code=GOODCODE12345&state={state}")).await;
-    assert!(ok["message"].as_str().unwrap().contains("Вход выполнен"), "{ok}");
-    assert!(ok.get("prompt").is_none(), "{ok}");
-    assert!(act("logout", "", "").await["message"].as_str().unwrap().contains("Вышли"));
+    // В своём — готово, и кода в адресе уже нет.
+    let r = raw(f.addr, &get(&back, &sid)).await;
+    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /\r\n"), "{r}");
+    f.login.set_player(login::Player::Ready);
+    let r = raw(f.addr, &get("/", &sid)).await;
+    assert!(r.contains("Вход выполнен как Аня") && r.contains("<h2>Готово</h2>") && r.contains("Soloist работает"), "{r}");
+    assert!(!r.contains("GOODCODE12345") && !r.contains("REFRESH-NEW"));
+    assert!(!raw(f.addr, &get("/", &sid)).await.contains("Вход выполнен как"), "сообщение показываем один раз");
+    let status = f.login.card_action("status", None).await;
+    assert!(status.contains("Вход выполнен: Аня") && status.contains("Soloist работает"), "{status}");
+
+    // Выход возвращает к началу.
+    assert!(f.login.card_action("logout", None).await.contains("Вышли из Spotify"));
+    assert!(raw(f.addr, &get("/", &sid)).await.contains("Create app"));
 }
 
-/// Пока страница входа выключена, на порту живёт только короткий адрес из карточки.
+/// Человек нажал в Spotify «Отмена».
 #[tokio::test(flavor = "current_thread")]
-async fn short_link_redirects_and_nothing_else_is_open() {
-    let f = start("go", json!({"client_id": ID, "client_secret": SECRET})).await;
-    f.login.set_page(false);
-    let get = |p: &str| format!("GET {p} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").into_bytes();
-    assert!(raw(f.addr, &get("/go")).await.contains("Войти в Spotify"), "до нажатия кнопки ссылки нет");
-    f.login.set_short(Some("http://127.0.0.1/go".into()));
-    f.login.card_action("login", "", "", std::time::Instant::now()).await;
-    let r = raw(f.addr, &get("/go")).await;
-    assert!(r.starts_with("HTTP/1.1 302") && r.contains("Location: https://accounts.spotify.com/authorize?client_id="), "{r}");
-    assert!(raw(f.addr, &get("/")).await.starts_with("HTTP/1.1 404"));
-    assert!(raw(f.addr, &post("/logout", "")).await.starts_with("HTTP/1.1 404"));
-    f.login.set_page(true);
-    assert!(raw(f.addr, &get("/")).await.starts_with("HTTP/1.1 200"));
+async fn cancelled_login_is_explained() {
+    let f = start("cancel", json!({"client_id": ID, "client_secret": SECRET})).await;
+    let r = raw(f.addr, &get("/", "")).await;
+    raw(f.addr, &get(&format!("/callback?error=access_denied&state={}.127.0.0.1", state_of(&r)), &sid_of(&r))).await;
+    assert!(raw(f.addr, &get("/", "")).await.contains("Вход отменён"));
+}
+
+/// Ключи из настроек Soloist: в приложении старый адрес возврата, адрес страницы с ошибкой вставляют руками.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_keys_login_by_pasted_address() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = stub_spotify(log.clone()).await;
+    let dir = tmpdir("flow");
+    let solo = dir.join("solo");
+    std::fs::create_dir_all(&solo).unwrap();
+    std::fs::write(solo.join("spotify_api.conf"), format!("SPOTIFY_CLIENT_ID=\"{ID}\"\nSPOTIFY_CLIENT_SECRET=\"{SECRET}\"\n")).unwrap();
+    let mut s = Map::new();
+    s.insert("soloist_dir".into(), solo.display().to_string().into());
+    let login = Arc::new(Login::new(dir.clone(), s, base, Box::new(|_| {})));
+    let (addr, _h) = login::serve(login.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
+    let csrf = login.csrf().to_string();
+    let page = raw(addr, &get("/", "")).await;
+    let (state, sid) = (state_of(&page), sid_of(&page));
+    assert!(page.contains("; HttpOnly; SameSite=Lax; Path=/"));
+    let form = |code: &str| format!("csrf={csrf}&url={}", enc_url(code, &state));
+    assert!(raw(addr, &post_c("/code", &form("BADCODE123456"), &sid)).await.contains("не принял код"));
+    let r = raw(addr, &post_c("/code", &form("GOODCODE12345"), &sid)).await;
+    assert!(r.contains("Вход выполнен как Аня") && !r.contains("GOODCODE12345"), "{r}");
+    {
+        let l = log.lock().unwrap();
+        let ex = l.iter().find(|r| r.contains("GOODCODE12345")).unwrap();
+        assert!(ex.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback") && ex.contains(GOOD_AUTH));
+    }
+    assert!(raw(addr, &post_c("/code", &form("GOODCODE12345"), &sid)).await.contains("Вход устарел"), "state одноразовый");
 }

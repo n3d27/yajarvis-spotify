@@ -15,15 +15,7 @@
   "main": "spotify-plugin",
   "min_core": "0.11.0",
   "homepage": "https://github.com/n3d27/yajarvis-spotify",
-  "settings": [
-    {
-      "key": "login_page",
-      "label": "Запасная страница входа",
-      "type": "bool",
-      "default": false,
-      "hint": "Включите, если войти кнопкой «Войти в Spotify» не получилось, и откройте http://<ip колонки>:8899. Работает только в домашней сети."
-    }
-  ],
+  "settings": [],
   "actions": [
     {
       "id": "login",

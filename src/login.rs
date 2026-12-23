@@ -1,13 +1,12 @@
-//! Страница входа в Spotify: маленький HTTP/1.1-сервер на tokio, доступный только из домашней сети.
-//! Запасная страница `http://<ip колонки>:8899`; основной вход — кнопками карточки в панели. Секреты, коды и токены на страницу
-//! и в журнал не попадают.
+//! Мастер входа: `http://<ip колонки>:8899`. Открывается кнопкой «Войти в Spotify» в карточке плагина
+//! и сам закрывается. Проверяет Soloist, принимает ключи приложения и проводит вход.
+//! Секреты, коды и токены на страницу и в журнал не попадают.
 
 use crate::keys::{self, Keys, Source, Sources};
 use crate::web::{self, Base, enc};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,7 +14,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 pub const PORT: u16 = 8899;
+/// Старый адрес возврата: на нём ничего нет, адрес страницы с ошибкой человек копирует сам.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8888/callback";
+/// Страница, которая возвращает браузер на колонку (`docs/index.html`, GitHub Pages): Spotify не
+/// разрешает возврат на http-адрес домашней сети. Адрес колонки едет в `state`.
+pub const BRIDGE_URI: &str = "https://n3d27.github.io/yajarvis-spotify/";
+const DASHBOARD: &str = "https://developer.spotify.com/dashboard";
+const SOLOIST_KEY: &str = "https://developer.spotify.com/dashboard/soloist";
+const SOLOIST_PACKAGE: &str = "https://github.com/Horohi/soloist-station-lite#standalone-installsh";
+/// Сколько мастер открыт после нажатия кнопки: первый раз человек ещё заводит приложение Spotify.
+pub const OPEN_FOR: Duration = Duration::from_secs(60 * 60);
 pub const SCOPE: &str = "user-library-read user-library-modify user-read-private playlist-read-private playlist-read-collaborative";
 pub const AUTHORIZE: &str = "https://accounts.spotify.com/authorize";
 /// Предел тела запроса.
@@ -27,8 +35,6 @@ pub const STATE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Свежее состояние входа используется повторно, чтобы GET не плодил записи.
 const STATE_REUSE: Duration = Duration::from_secs(5 * 60);
 const SESSION_CAP: usize = 16;
-/// Как часто фоновая задача проверяет имя пользователя в Spotify.
-pub const NAME_REFRESH: Duration = Duration::from_secs(10 * 60);
 const ME_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_CONNS: usize = 16;
 const MAX_FIELD: usize = 200;
@@ -290,16 +296,11 @@ pub fn random_hex(bytes: usize) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Первые 4 символа и многоточие.
-pub fn mask(s: &str) -> String {
-    if s.chars().count() <= 4 { "…".into() } else { format!("{}…", s.chars().take(4).collect::<String>()) }
-}
-
-pub fn authorize_url(client_id: &str, state: &str) -> String {
+pub fn authorize_url(client_id: &str, redirect: &str, state: &str) -> String {
     format!(
         "{AUTHORIZE}?client_id={}&response_type=code&redirect_uri={}&scope={}&show_dialog=true&state={}",
         enc(client_id),
-        enc(REDIRECT_URI),
+        enc(redirect),
         enc(SCOPE),
         enc(state)
     )
@@ -346,20 +347,14 @@ pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
     out
 }
 
-/// Строка журнала при запуске.
-pub fn startup_line(ip: Option<Ipv4Addr>, port: u16) -> String {
-    match ip {
-        Some(ip) => format!("spotify-плагин: страница входа — http://{ip}:{port}"),
-        None => format!("spotify-плагин: страница входа — http://<ip колонки>:{port}"),
-    }
-}
-
 // ---------- запрос и ответ ----------
 
 #[derive(Debug)]
 pub struct Request {
     pub method: String,
     pub path: String,
+    /// Часть адреса после `?`.
+    pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -439,7 +434,9 @@ async fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
     } else {
         body.clear();
     }
-    Ok(Request { method, path, headers, body })
+    let query = head.lines().next().and_then(|l| l.split(' ').nth(1)).and_then(|t| t.split_once('?')).map_or("", |(_, q)| q);
+    let query = query.split('#').next().unwrap_or("").to_string();
+    Ok(Request { method, path, query, headers, body })
 }
 
 pub struct Response {
@@ -447,7 +444,7 @@ pub struct Response {
     pub body: String,
     /// Значение для `Set-Cookie`.
     pub cookie: Option<String>,
-    /// Куда перейти (ответ 302). Только адреса, которые построили мы сами.
+    /// Куда перейти (ответ 303). Только адреса, которые построили мы сами.
     pub location: Option<String>,
 }
 
@@ -455,7 +452,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
-        302 => "Found",
+        303 => "See Other",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -481,7 +478,7 @@ impl Response {
             self.status,
             reason(self.status),
             body.len(),
-            self.cookie.as_ref().map(|c| format!("Set-Cookie: sid={c}; HttpOnly; SameSite=Strict; Path=/; Max-Age=900\r\n")).unwrap_or_default(),
+            self.cookie.as_ref().map(|c| format!("Set-Cookie: sid={c}; HttpOnly; SameSite=Lax; Path=/; Max-Age=900\r\n")).unwrap_or_default(),
             self.location.as_ref().map(|l| format!("Location: {l}\r\n")).unwrap_or_default()
         );
         let mut v = head.into_bytes();
@@ -507,28 +504,47 @@ pub enum Who {
     Failed,
 }
 
+/// Состояние Soloist на колонке.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Player {
+    Unknown,
+    Missing,
+    LoggedOut,
+    Ready,
+}
+
+pub struct Links {
+    /// С возвратом на колонку: копировать ничего не надо.
+    pub bridge: String,
+    /// Со старым адресом возврата: адрес страницы с ошибкой надо вставить.
+    pub paste: String,
+}
+
 pub struct View {
     pub csrf: String,
     pub flash: Flash,
-    /// `None` — токена нет.
+    /// `None` — вход не выполнен.
     pub logged: Option<Who>,
-    pub keys: Keys,
+    /// Ключи введены в мастере, значит, в приложении прописан `BRIDGE_URI`.
+    pub own_app: bool,
     pub sources: Sources,
-    pub authorize: Option<String>,
-    pub can_logout: bool,
+    /// `None` — ключей ещё нет.
+    pub links: Option<Links>,
+    pub player: Player,
 }
 
-fn source_label(s: Source) -> &'static str {
-    match s {
-        Source::Panel => "настройки панели",
-        Source::Page => "эта страница",
-        Source::Conf => "spotify_api.conf",
-        Source::None => "не задано",
-    }
+const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0f1218;color:#e6e9ef;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:22px;margin:8px 0 16px}h2{font-size:17px;margin:0 0 8px}section{background:#181c25;border:1px solid #262c39;border-radius:12px;padding:14px 16px;margin:0 0 14px}p{margin:6px 0}ol,ul{margin:6px 0;padding-left:22px}.muted{color:#9aa3b5;font-size:14px}.ok{color:#4ade80}.bad{color:#f59e0b}.err{background:#3a1b1b;border:1px solid #7a2b2b;border-radius:8px;padding:10px 12px;margin:0 0 14px}.good{background:#14301f;border:1px solid #226b3c;border-radius:8px;padding:10px 12px;margin:0 0 14px}label{display:block;margin:10px 0 4px;font-size:14px;color:#c4cad8}input,textarea{width:100%;background:#0f1218;color:#e6e9ef;border:1px solid #333b4d;border-radius:8px;padding:10px;font:inherit}button,a.btn{display:inline-block;background:#1db954;color:#06210f;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;text-decoration:none;margin-top:12px}button.sec,a.sec{background:#2a3142;color:#e6e9ef}.steps{list-style:none;padding:0;margin:0}.steps li{margin:6px 0}li{margin:6px 0}details{margin-top:12px}summary{cursor:pointer;color:#7ab8ff}code.copy{display:inline-block;margin:6px 0;padding:6px 8px;user-select:all}a{color:#7ab8ff}code{background:#0f1218;border-radius:4px;padding:1px 5px;word-break:break-all}";
+
+fn mark(o: &mut String, done: Option<bool>, text: &str) {
+    let (class, sign) = match done {
+        Some(true) => ("ok", "✓"),
+        Some(false) => ("bad", "○"),
+        None => ("muted", "?"),
+    };
+    o.push_str(&format!("<li class={class}><b>{sign}</b> {}</li>", html_escape(text)));
 }
 
-const CSS: &str = "*{box-sizing:border-box}body{margin:0;background:#0f1218;color:#e6e9ef;font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif}main{max-width:560px;margin:0 auto;padding:16px}h1{font-size:22px;margin:8px 0 16px}h2{font-size:17px;margin:0 0 8px}section{background:#181c25;border:1px solid #262c39;border-radius:12px;padding:14px 16px;margin:0 0 14px}p{margin:6px 0}ol,ul{margin:6px 0;padding-left:22px}.muted{color:#9aa3b5;font-size:14px}.ok{color:#4ade80}.bad{color:#f59e0b}.err{background:#3a1b1b;border:1px solid #7a2b2b;border-radius:8px;padding:10px 12px;margin:0 0 14px}.good{background:#14301f;border:1px solid #226b3c;border-radius:8px;padding:10px 12px;margin:0 0 14px}label{display:block;margin:10px 0 4px;font-size:14px;color:#c4cad8}input,textarea{width:100%;background:#0f1218;color:#e6e9ef;border:1px solid #333b4d;border-radius:8px;padding:10px;font:inherit}button,a.btn{display:inline-block;background:#1db954;color:#06210f;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;text-decoration:none;margin-top:12px}button.sec{background:#2a3142;color:#e6e9ef}a{color:#7ab8ff}code{background:#0f1218;border-radius:4px;padding:1px 5px;word-break:break-all}";
-
+/// Страница показывает, что уже готово, и только следующий шаг.
 pub fn render(v: &View) -> String {
     let e = html_escape;
     let csrf = e(&v.csrf);
@@ -536,68 +552,93 @@ pub fn render(v: &View) -> String {
     o.push_str("<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content=dark><title>Spotify для Джарвиса</title><style>");
     o.push_str(CSS);
     o.push_str("</style></head><body><main><h1>Spotify для Джарвиса</h1>");
-
     match &v.flash {
         Flash::None => {}
         Flash::Ok(m) => o.push_str(&format!("<div class=good>{}</div>", e(m))),
         Flash::Err(m) => o.push_str(&format!("<div class=err>{}</div>", e(m))),
     }
 
-    o.push_str("<section>");
+    o.push_str("<section><ul class=steps>");
+    match v.player {
+        Player::Ready => mark(&mut o, Some(true), "Soloist работает на колонке"),
+        Player::Missing => mark(&mut o, Some(false), "Soloist на колонке не найден"),
+        Player::LoggedOut => mark(&mut o, Some(false), "Soloist не подключён к Spotify"),
+        Player::Unknown => mark(&mut o, None, "Soloist проверяется, обновите страницу"),
+    }
+    mark(&mut o, Some(v.links.is_some()), "Ключи приложения Spotify");
     match &v.logged {
-        None => o.push_str("<p class=bad><b>Spotify: вход не выполнен</b></p>"),
-        Some(Who::Known(name)) => o.push_str(&format!("<p class=ok><b>Spotify: вход выполнен ({})</b></p>", e(name))),
-        Some(Who::Unknown) => o.push_str("<p class=ok><b>Spotify: вход выполнен</b></p>"),
-        Some(Who::Failed) => o.push_str("<p class=bad><b>Spotify: токен сохранён, но проверить вход не удалось</b></p>"),
+        None => mark(&mut o, Some(false), "Вход в Spotify"),
+        Some(Who::Known(n)) => mark(&mut o, Some(true), &format!("Вход в Spotify: {n}")),
+        Some(Who::Unknown) => mark(&mut o, Some(true), "Вход в Spotify"),
+        Some(Who::Failed) => mark(&mut o, Some(false), "Вход сохранён, но Spotify его не подтвердил"),
     }
-    if v.keys.can_search() {
-        o.push_str("<p>Ключи приложения: <span class=ok>заданы</span></p>");
-    } else {
-        o.push_str("<p>Ключи приложения: <span class=bad>не заданы</span></p>");
-    }
-    o.push_str("<ul class=muted>");
-    for (name, val, src) in [
-        ("Client ID", &v.keys.client_id, v.sources.client_id),
-        ("Client Secret", &v.keys.client_secret, v.sources.client_secret),
-        ("Refresh token", &v.keys.refresh_token, v.sources.refresh_token),
-    ] {
-        let shown = if val.is_empty() || name == "Refresh token" { String::new() } else { format!(" {}", e(&mask(val))) };
-        o.push_str(&format!("<li>{name}:{shown} — {}</li>", source_label(src)));
-    }
-    o.push_str("</ul>");
-    if v.sources.refresh_token == Source::Panel {
-        o.push_str("<p class=bad>В настройках панели указан refresh token — он главнее входа со страницы. Чтобы использовать вход отсюда, очистите это поле в панели.</p>");
-    }
-    o.push_str("</section>");
+    o.push_str("</ul></section>");
 
-    o.push_str("<section><h2>1. Ключи приложения Spotify</h2><ol>");
-    o.push_str("<li>Откройте <a href=\"https://developer.spotify.com/dashboard\" rel=noreferrer>developer.spotify.com/dashboard</a> и нажмите <b>Create app</b>.</li>");
-    o.push_str("<li>В поле <b>Redirect URIs</b> добавьте <code>http://127.0.0.1:8888/callback</code>.</li>");
-    o.push_str("<li>Откройте <b>Settings</b> приложения и скопируйте <b>Client ID</b> и <b>Client Secret</b>.</li></ol>");
-    o.push_str(&format!(
-        "<form method=post action=\"/creds\"><input type=hidden name=csrf value=\"{csrf}\"><label for=cid>Client ID</label><input id=cid name=client_id autocomplete=off autocapitalize=off spellcheck=false maxlength=200><label for=sec>Client Secret</label><input id=sec name=client_secret type=password autocomplete=off maxlength=200><p class=muted>Пустое поле оставляет сохранённое значение.</p><button type=submit>Сохранить</button></form></section>"
-    ));
-
-    o.push_str("<section><h2>2. Вход</h2>");
-    match &v.authorize {
-        Some(url) => o.push_str(&format!(
-            "<p>Нажмите, войдите в Spotify и нажмите «Принять».</p><a class=btn href=\"{}\" rel=noreferrer>Войти через Spotify</a>",
-            e(url)
+    match v.player {
+        Player::Missing => o.push_str(&format!(
+            "<section><h2>Поставьте Soloist</h2><p>Это плеер Spotify, который играет на самой колонке. Плагин им управляет, без него музыки не будет.</p><ol>\
+<li>Получите ключ Soloist: <a href=\"{SOLOIST_KEY}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard/soloist</a>. Нужен Premium.</li>\
+<li>Установите на колонку пакет <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a>: раздел <b>Standalone (install.sh)</b>. Понадобится компьютер с <code>adb</code> и 35 МБ свободного места на колонке. Установщик спросит ключ из первого шага. Вариант через YAM плагин пока не видит.</li>\
+<li>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку.</li></ol>\
+<a class=\"btn sec\" href=\"/\">Проверить снова</a><p class=muted>Ключи и вход ниже можно сделать уже сейчас.</p></section>"
         )),
-        None => o.push_str("<p class=muted>Сначала сохраните ключи приложения (шаг 1).</p>"),
+        Player::LoggedOut => o.push_str("<section><h2>Подключите колонку</h2><p>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку. Это нужно один раз.</p><a class=\"btn sec\" href=\"/\">Проверить снова</a></section>"),
+        Player::Ready | Player::Unknown => {}
     }
-    o.push_str("</section>");
 
-    o.push_str(&format!(
-        "<section><h2>3. Вставьте адрес</h2><p>После „Принять“ браузер откроет страницу с ошибкой: она не загрузится или покажет сообщение прокси, например Bad Request. Это нормально. Скопируйте адрес из строки браузера целиком (он начинается с http://127.0.0.1:8888/callback) и вставьте сюда.</p><form method=post action=\"/code\"><input type=hidden name=csrf value=\"{csrf}\"><label for=u>Адрес страницы</label><textarea id=u name=url rows=4 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea><button type=submit>Готово</button></form></section>"
-    ));
-
-    if v.can_logout {
+    let paste = |o: &mut String| {
         o.push_str(&format!(
-            "<section><h2>Выйти</h2><p class=muted>Удалит ключи и токен, сохранённые этой страницей.</p><form method=post action=\"/logout\"><input type=hidden name=csrf value=\"{csrf}\"><button class=sec type=submit>Выйти</button></form></section>"
+            "<form method=post action=\"/code\"><input type=hidden name=csrf value=\"{csrf}\"><label for=u>Адрес страницы с ошибкой, начинается с {REDIRECT_URI}</label><textarea id=u name=url rows=3 autocomplete=off autocapitalize=off spellcheck=false maxlength=4000></textarea><button type=submit>Готово</button></form>"
         ));
+    };
+    match (&v.links, &v.logged) {
+        (None, _) => o.push_str(&format!(
+            "<section><h2>Создайте приложение Spotify</h2><p>Оно только ваше и нужно один раз, чтобы плагин видел ваши лайки и плейлисты. Займёт пару минут.</p><ol>\
+<li>Откройте <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard</a>, войдите своим аккаунтом Spotify и примите условия, если попросят.</li>\
+<li>Нажмите <b>Create app</b>.</li>\
+<li><b>App name</b> и <b>App description</b>: любые, например <code>YaJarvis</code>.</li>\
+<li><b>Redirect URIs</b>: вставьте этот адрес и нажмите <b>Add</b>:<br><code class=copy>{BRIDGE_URI}</code></li>\
+<li>Отметьте <b>Web API</b>, согласитесь с условиями и нажмите <b>Save</b>.</li>\
+<li>Скопируйте сюда <b>Client ID</b> и <b>Client Secret</b> (он за ссылкой <b>View client secret</b>).</li></ol>\
+<form method=post action=\"/creds\"><input type=hidden name=csrf value=\"{csrf}\"><label for=cid>Client ID</label><input id=cid name=client_id autocomplete=off autocapitalize=off spellcheck=false maxlength=200 required><label for=sec>Client Secret</label><input id=sec name=client_secret type=password autocomplete=off maxlength=200 required><button type=submit>Проверить и сохранить</button></form></section>"
+        )),
+        (Some(l), logged) => {
+            let done = matches!(logged, Some(Who::Known(_) | Who::Unknown));
+            if done {
+                o.push_str("<section><h2>Готово</h2><p>Страницу можно закрыть. Скажите «Джарвис, включи мои лайки в спотифай» или откройте «Плеер» в панели.</p></section>");
+            }
+            o.push_str("<section>");
+            o.push_str(if done { "<details><summary>Войти ещё раз</summary>" } else { "<h2>Войдите в Spotify</h2>" });
+            if v.own_app {
+                o.push_str(&format!(
+                    "<p>Нажмите кнопку и согласитесь. Spotify сам вернёт вас сюда.</p><a class=btn href=\"{}\" rel=noreferrer>Войти через Spotify</a>\
+<details><summary>Spotify пишет «redirect_uri: Not matching configuration»</summary><p>В <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>настройках приложения</a> в <b>Redirect URIs</b> должен быть точно такой адрес, с косой чертой в конце: <code class=copy>{BRIDGE_URI}</code> После <b>Add</b> нажмите <b>Save</b>.</p></details>",
+                    e(&l.bridge)
+                ));
+            } else {
+                o.push_str(&format!(
+                    "<p>1. Нажмите кнопку и согласитесь.<br>2. Откроется страница с ошибкой, так и должно быть.<br>3. Скопируйте её адрес из строки браузера и вставьте сюда.</p><a class=btn href=\"{}\" target=_blank rel=noreferrer>Войти через Spotify</a>",
+                    e(&l.paste)
+                ));
+                paste(&mut o);
+                o.push_str(&format!(
+                    "<details><summary>Не хочу копировать адрес</summary><p>Добавьте в <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>настройках приложения</a> в <b>Redirect URIs</b> адрес <code class=copy>{BRIDGE_URI}</code> и сохраните. Потом <a href=\"{}\" rel=noreferrer>войдите так</a>.</p></details>",
+                    e(&l.bridge)
+                ));
+            }
+            if done {
+                o.push_str("</details>");
+            }
+            o.push_str("</section>");
+            if v.sources.refresh_token == Source::Panel {
+                o.push_str("<p class=bad>В старых настройках плагина указан refresh token, он главнее входа отсюда.</p>");
+            }
+            if v.own_app {
+                o.push_str(&format!("<form method=post action=\"/logout\"><input type=hidden name=csrf value=\"{csrf}\"><button class=sec type=submit>Начать заново с другими ключами</button></form>"));
+            }
+        }
     }
-    o.push_str("<p class=muted>Страница доступна только из домашней сети.</p></main></body></html>");
+    o.push_str("<p class=muted>Страница открыта только для домашней сети и закроется сама через час. Ключи хранятся на колонке.</p></main></body></html>");
     o
 }
 
@@ -612,35 +653,12 @@ pub struct Login {
     csrf: String,
     sessions: Mutex<Sessions>,
     name: Mutex<Option<(Result<String, ()>, Instant)>>,
-    /// Вход из карточки плагина в панели: его сеанс и введённый Client ID до ввода секрета.
-    card: Mutex<Card>,
-    /// Открыта ли страница входа целиком. Иначе на порту отвечает только короткий адрес `/go`.
-    page_open: AtomicBool,
+    /// Видит ли плагин Soloist: без него вход удастся, а музыка не заиграет.
+    player: Mutex<Player>,
+    /// Сообщение для следующего показа страницы: после возврата из Spotify адрес с кодом убираем.
+    flash: Mutex<Option<Flash>>,
     on_change: OnChange,
 }
-
-#[derive(Default)]
-struct Card {
-    sid: Option<String>,
-    client_id: String,
-    /// Полная ссылка Spotify, на которую ведёт короткий адрес, и когда её выдали.
-    link: Option<(String, Instant)>,
-    /// Короткий адрес на колонке, если удалось занять порт.
-    short: Option<String>,
-}
-
-/// Ответ карточке плагина: сообщение и, если нужно, следующее поле.
-fn card(message: &str, prompt: Option<(&str, &str, &str)>) -> Value {
-    let mut v = json!({"message": message});
-    if let Some((step, kind, label)) = prompt {
-        v["prompt"] = json!({"step": step, "type": kind, "label": label});
-    }
-    v
-}
-
-const ASK_ID: (&str, &str, &str) = ("client_id", "text", "Client ID");
-const ASK_SECRET: (&str, &str, &str) = ("client_secret", "password", "Client Secret");
-const ASK_URL: (&str, &str, &str) = ("url", "text", "Адрес из строки браузера, начинается с http://127.0.0.1:8888");
 
 impl Login {
     /// `on_change` вызывается после сохранения или удаления данных: пересобрать ключи и сбросить кэши токенов.
@@ -652,8 +670,8 @@ impl Login {
             csrf: random_hex(16),
             sessions: Mutex::new(Sessions::default()),
             name: Mutex::new(None),
-            card: Mutex::new(Card::default()),
-            page_open: AtomicBool::new(true),
+            player: Mutex::new(Player::Unknown),
+            flash: Mutex::new(None),
             on_change,
         }
     }
@@ -696,7 +714,7 @@ impl Login {
     }
 
     /// Спрашивает у Spotify имя пользователя и кэширует результат, в том числе неудачу.
-    /// Вызывается фоновой задачей не чаще раза в `NAME_REFRESH`, а не из `GET /`.
+    /// `GET /` этого не делает: страница открывается мгновенно и без запросов наружу.
     pub async fn refresh_name(&self) {
         let (keys, _) = self.keys_now();
         if !keys.has_user() {
@@ -710,18 +728,19 @@ impl Login {
         *self.name.lock().unwrap() = Some((v, Instant::now()));
     }
 
-    fn page(&self, flash: Flash, now: Instant, sid: Option<&str>) -> Response {
+    fn page(&self, flash: Flash, now: Instant, sid: Option<&str>, host: &str) -> Response {
         let (keys, sources) = self.keys_now();
         let logged = self.who(&keys);
         let mut cookie = None;
-        let authorize = (!keys.client_id.is_empty()).then(|| {
+        let links = keys.can_search().then(|| {
             let (id, state) = self.sessions.lock().unwrap().issue(sid, now, || random_hex(16));
             cookie = Some(id);
-            authorize_url(&keys.client_id, &state)
+            Links {
+                bridge: authorize_url(&keys.client_id, BRIDGE_URI, &format!("{state}.{host}")),
+                paste: authorize_url(&keys.client_id, REDIRECT_URI, &state),
+            }
         });
-        let (pid, psec) = keys::load_creds(&self.data_dir);
-        let can_logout = !pid.is_empty() || !psec.is_empty() || !keys::page_token(&self.store()).is_empty();
-        let v = View { csrf: self.csrf.clone(), flash, logged, keys, sources, authorize, can_logout };
+        let v = View { csrf: self.csrf.clone(), flash, logged, own_app: sources.client_id == Source::Page, sources, links, player: *self.player.lock().unwrap() };
         Response { status: 200, body: render(&v), cookie, location: None }
     }
 
@@ -730,18 +749,18 @@ impl Login {
         if !req.header("host").is_some_and(host_ok) {
             return Response::plain(403, "Откройте страницу по IP-адресу колонки.");
         }
-        if req.path == "/go" {
-            return match self.go_target(now) {
-                Some(l) => Response { status: 302, body: String::new(), cookie: None, location: Some(l) },
-                None => Response::plain(404, "Ссылка устарела. В панели нажмите «Войти в Spotify» ещё раз."),
-            };
-        }
-        if !self.page_is_open() {
-            return Response::plain(404, "Страница входа выключена. Войдите кнопкой в панели: Настройки → Плагины → Spotify.");
-        }
         let sid = session_from_cookie(req.header("cookie"));
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/") => self.page(Flash::None, now, sid.as_deref()),
+            ("GET", "/") => {
+                let flash = self.flash.lock().unwrap().take().unwrap_or(Flash::None);
+                self.page(flash, now, sid.as_deref(), req.header("host").unwrap_or(""))
+            }
+            // Возврат из Spotify через `BRIDGE_URI`. `state` проверяется по cookie этого браузера.
+            ("GET", "/callback") => {
+                let flash = self.exchange(&format!("?{}", req.query), BRIDGE_URI, now, sid.as_deref()).await;
+                *self.flash.lock().unwrap() = Some(flash);
+                Response { status: 303, body: String::new(), cookie: None, location: Some("/".into()) }
+            }
             ("GET", "/favicon.ico") => Response { status: 204, body: String::new(), cookie: None, location: None },
             ("POST", "/creds" | "/code" | "/logout") => {
                 // Форма должна прийти с этой же страницы.
@@ -754,66 +773,70 @@ impl Login {
                     return Response::plain(403, "Форма устарела. Обновите страницу и попробуйте ещё раз.");
                 }
                 let flash = match req.path.as_str() {
-                    "/creds" => self.save_creds(&form),
-                    "/code" => self.exchange(form_get(&form, "url"), now, sid.as_deref()).await,
+                    "/creds" => self.save_creds(&form).await,
+                    "/code" => self.exchange(form_get(&form, "url"), REDIRECT_URI, now, sid.as_deref()).await,
                     _ => self.logout(),
                 };
-                self.page(flash, now, sid.as_deref())
+                self.page(flash, now, sid.as_deref(), host)
             }
-            (_, "/" | "/favicon.ico" | "/creds" | "/code" | "/logout") => Response::plain(405, "Метод не поддерживается."),
+            (_, "/" | "/callback" | "/favicon.ico" | "/creds" | "/code" | "/logout") => Response::plain(405, "Метод не поддерживается."),
             _ => Response::plain(404, "Страница не найдена."),
         }
     }
 
-    fn save_creds(&self, form: &[(String, String)]) -> Flash {
+    async fn save_creds(&self, form: &[(String, String)]) -> Flash {
         let (id, secret) = (form_get(form, "client_id").trim(), form_get(form, "client_secret").trim());
-        let valid = |s: &str| s.len() <= MAX_FIELD && s.chars().all(|c| c.is_ascii_graphic());
-        if id.is_empty() && secret.is_empty() {
-            return Flash::Err("Введите Client ID и Client Secret.".into());
+        let valid = |s: &str| !s.is_empty() && s.len() <= MAX_FIELD && s.chars().all(|c| c.is_ascii_graphic());
+        if id.is_empty() || secret.is_empty() {
+            return Flash::Err("Заполните оба поля: Client ID и Client Secret.".into());
         }
         if !valid(id) || !valid(secret) {
-            return Flash::Err("Значения не похожи на ключи Spotify: уберите пробелы и лишние символы.".into());
+            return Flash::Err("Это не похоже на ключи Spotify: в них только латинские буквы и цифры, без пробелов.".into());
         }
-        let (old_id, old_secret) = keys::load_creds(&self.data_dir);
-        let new_id = if id.is_empty() { old_id } else { id.to_string() };
-        let new_secret = if secret.is_empty() { old_secret } else { secret.to_string() };
-        if keys::save_creds(&self.data_dir, &new_id, &new_secret).is_err() {
-            eprintln!("spotify-плагин: не удалось сохранить ключи со страницы входа");
+        if id == secret {
+            return Flash::Err("В оба поля вставлено одно и то же. Client Secret показывается по ссылке View client secret.".into());
+        }
+        // Сразу спрашиваем Spotify: иначе ошибка в ключах всплыла бы только в конце входа.
+        let keys = Keys { client_id: id.into(), client_secret: secret.into(), ..Default::default() };
+        let unchecked = match web::check_app(&self.base, &keys).await {
+            Ok(true) => false,
+            Ok(false) => return Flash::Err("Spotify не принял эти ключи. Скопируйте Client ID и Client Secret ещё раз из настроек приложения.".into()),
+            Err(_) => true,
+        };
+        if keys::save_creds(&self.data_dir, id, secret).is_err() {
+            eprintln!("spotify-плагин: не удалось сохранить ключи");
             return Flash::Err("Не удалось сохранить ключи на колонке.".into());
         }
         self.changed();
-        let (_, src) = self.keys_now();
-        if src.client_id == Source::Panel || src.client_secret == Source::Panel {
-            Flash::Ok("Сохранено. Но часть ключей задана в настройках панели — они главнее.".into())
-        } else {
-            Flash::Ok("Ключи сохранены. Теперь шаг 2.".into())
-        }
+        Flash::Ok(if unchecked { "Ключи сохранены, но Spotify сейчас не ответил. Продолжайте." } else { "Ключи подошли. Остался вход." }.into())
     }
 
-    async fn exchange(&self, url: &str, now: Instant, sid: Option<&str>) -> Flash {
+    async fn exchange(&self, url: &str, redirect: &str, now: Instant, sid: Option<&str>) -> Flash {
         let (keys, src) = self.keys_now();
         if !keys.can_search() {
-            return Flash::Err("Сначала сохраните ключи приложения (шаг 1).".into());
+            return Flash::Err("Сначала сохраните ключи приложения.".into());
         }
         let pasted = match parse_pasted(url) {
             Ok(p) => p,
             Err(PasteError::Empty) => return Flash::Err("Вставьте адрес страницы, которая не загрузилась.".into()),
-            Err(PasteError::Denied) => return Flash::Err("Вход отменён в Spotify. Начните заново с шага 2.".into()),
+            Err(PasteError::Denied) => return Flash::Err("Вход отменён в Spotify. Попробуйте ещё раз.".into()),
             Err(PasteError::Bare) => return Flash::Err("Вставьте адрес целиком, вместе с https://… (или http://127.0.0.1:8888/callback?code=…), а не только код.".into()),
             Err(PasteError::NoCode) => {
                 return Flash::Err("В адресе не нашёл код. Скопируйте всю строку целиком, она начинается с http://127.0.0.1:8888/callback".into());
             }
         };
-        let stale = || Flash::Err("Вход устарел или начат не здесь. Нажмите «Войти через Spotify» ещё раз (шаг 2).".into());
+        let stale = || Flash::Err("Вход устарел или начат не здесь. Нажмите «Войти через Spotify» ещё раз.".into());
         // `state` из адреса должен принадлежать сеансу этого браузера (cookie).
         let (Some(sid), Some(state)) = (sid, pasted.state.as_deref()) else { return stale() };
+        // Через страницу возврата к `state` приписан адрес колонки.
+        let state = state.split('.').next().unwrap_or("");
         if !self.sessions.lock().unwrap().check(sid, state, now) {
             return stale();
         }
-        let ex = match web::exchange_code(&self.base, &keys, &pasted.code, REDIRECT_URI).await {
+        let ex = match web::exchange_code(&self.base, &keys, &pasted.code, redirect).await {
             Ok(ex) => ex,
             Err(e) if e == "invalid_grant" => {
-                return Flash::Err("Spotify не принял код: он уже использован или устарел. Начните заново с шага 2.".into());
+                return Flash::Err("Spotify не принял код: он уже использован или устарел. Попробуйте ещё раз.".into());
             }
             Err(e) => {
                 eprintln!("spotify-плагин: вход через страницу не удался: {e}");
@@ -841,105 +864,47 @@ impl Login {
         }
     }
 
-    /// Кнопки карточки плагина в панели (RPC `panel.action`): тот же вход, но по шагам.
-    /// Панель пускает сюда только вошедшего в неё человека.
-    pub async fn card_action(&self, action: &str, step: &str, value: &str, now: Instant) -> Value {
-        let said = |f: Flash| match f {
-            // Тексты общие со страницей входа, но шагов с номерами в карточке нет.
-            Flash::Ok(m) | Flash::Err(m) => m
-                .replace("Начните заново с шага 2.", "Нажмите «Войти в Spotify» ещё раз.")
-                .replace("Нажмите «Войти через Spotify» ещё раз (шаг 2).", "Нажмите «Войти в Spotify» ещё раз."),
-            Flash::None => String::new(),
-        };
-        match (action, step) {
-            ("login", "") if !self.keys_now().0.can_search() => card(
-                "Нужны ключи Spotify. На developer.spotify.com/dashboard нажмите Create app, в Redirect URIs добавьте http://127.0.0.1:8888/callback и скопируйте Client ID и Client Secret из Settings.",
-                Some(ASK_ID),
-            ),
-            ("login", "") => self.card_link(now),
-            ("login", "client_id") => {
-                self.card.lock().unwrap().client_id = value.trim().to_string();
-                card("", Some(ASK_SECRET))
-            }
-            ("login", "client_secret") => {
-                let id = std::mem::take(&mut self.card.lock().unwrap().client_id);
-                let form = [("client_id".to_string(), id), ("client_secret".to_string(), value.to_string())];
-                match self.save_creds(&form) {
-                    Flash::Err(m) => card(&m, Some(ASK_ID)),
-                    _ => self.card_link(now),
-                }
-            }
-            ("login", "url") => {
-                let sid = self.card.lock().unwrap().sid.clone();
-                match self.exchange(value, now, sid.as_deref()).await {
-                    f @ Flash::Err(_) => card(&said(f), Some(ASK_URL)),
-                    f => {
-                        self.card.lock().unwrap().link = None;
-                        card(&said(f), None)
-                    }
-                }
-            }
+    /// Кнопки карточки плагина в панели (RPC `panel.action`). `url` — адрес мастера, если порт занят нами.
+    pub async fn card_action(&self, action: &str, url: Option<&str>) -> String {
+        match (action, url) {
+            ("login", Some(url)) => format!("Откройте в браузере {url} — там всё по шагам, со ссылками. Адрес работает час."),
+            ("login", None) => format!("Не получилось открыть страницу входа: порт {PORT} на колонке занят."),
             ("status", _) => {
                 self.refresh_name().await;
                 let (keys, src) = self.keys_now();
-                let m = match self.who(&keys) {
-                    None => "Вход не выполнен: музыка играет, но лайки, плейлисты и поиск недоступны.".to_string(),
+                let login = match self.who(&keys) {
+                    None => "Вход не выполнен: нажмите «Войти в Spotify».".to_string(),
                     Some(Who::Known(n)) if src.refresh_token == Source::Conf => {
-                        format!("Вход выполнен: {n} (из настроек Soloist). Если не видны плейлисты, нажмите «Войти в Spotify».")
+                        format!("Вход выполнен: {n} (из настроек Soloist). Если не видны плейлисты, войдите ещё раз.")
                     }
                     Some(Who::Known(n)) => format!("Вход выполнен: {n}."),
-                    Some(_) => "Вход сохранён, но Spotify сейчас не отвечает или его отозвали. Попробуйте войти заново.".to_string(),
+                    Some(_) => "Вход сохранён, но Spotify его не подтвердил. Попробуйте войти ещё раз.".to_string(),
                 };
-                card(&m, None)
+                match &*self.player.lock().unwrap() {
+                    Player::Missing => format!("{login} Soloist на колонке не отвечает: без него музыка не заиграет. Что делать, написано на странице входа."),
+                    Player::LoggedOut => format!("{login} Soloist ещё не подключён: в приложении Spotify на телефоне выберите колонку в списке устройств."),
+                    Player::Ready => format!("{login} Soloist работает."),
+                    Player::Unknown => login,
+                }
             }
             ("logout", _) => {
                 self.logout();
                 let left = self.keys_now().0.has_user();
-                card(if left { "Вышли. Остался вход из настроек Soloist: его плагин не удаляет." } else { "Вышли из Spotify." }, None)
+                if left { "Вышли. Остался вход из настроек Soloist: его плагин не удаляет." } else { "Вышли из Spotify." }.into()
             }
-            _ => card("Неизвестное действие.", None),
+            _ => "Неизвестное действие.".into(),
         }
     }
 
-    fn card_link(&self, now: Instant) -> Value {
-        let keys = self.keys_now().0;
-        let mut c = self.card.lock().unwrap();
-        let (sid, state) = self.sessions.lock().unwrap().issue(c.sid.as_deref(), now, || random_hex(16));
-        c.sid = Some(sid);
-        let link = authorize_url(&keys.client_id, &state);
-        let m = match &c.short {
-            Some(short) => format!(
-                "1. Откройте {short} и нажмите «Принять». 2. Появится страница с ошибкой, так и должно быть. 3. Скопируйте её адрес из строки браузера и вставьте ниже."
-            ),
-            None => format!("Откройте ссылку, нажмите «Принять», скопируйте адрес страницы с ошибкой и вставьте ниже: {link}"),
-        };
-        c.link = Some((link, now));
-        card(&m, Some(ASK_URL))
-    }
-
-    /// Куда ведёт короткий адрес; живёт столько же, сколько вход.
-    pub fn go_target(&self, now: Instant) -> Option<String> {
-        let c = self.card.lock().unwrap();
-        c.link.as_ref().filter(|(_, at)| now.saturating_duration_since(*at) < STATE_TTL).map(|(l, _)| l.clone())
-    }
-
-    pub fn set_short(&self, url: Option<String>) {
-        self.card.lock().unwrap().short = url;
-    }
-
-    pub fn set_page(&self, open: bool) {
-        self.page_open.store(open, Ordering::Relaxed);
-    }
-
-    pub fn page_is_open(&self) -> bool {
-        self.page_open.load(Ordering::Relaxed)
+    pub fn set_player(&self, p: Player) {
+        *self.player.lock().unwrap() = p;
     }
 
     fn logout(&self) -> Flash {
         keys::clear_page(&self.data_dir);
         self.sessions.lock().unwrap().clear();
         self.changed();
-        Flash::Ok("Готово: ключи и токен, сохранённые этой страницей, удалены.".into())
+        Flash::Ok("Вы вышли: ключи и вход удалены с колонки.".into())
     }
 }
 
@@ -1178,7 +1143,7 @@ mod tests {
 
     #[test]
     fn authorize_link_has_required_params() {
-        let u = authorize_url("cid 1", "st&1");
+        let u = authorize_url("cid 1", REDIRECT_URI, "st&1");
         assert!(u.starts_with("https://accounts.spotify.com/authorize?client_id=cid%201&response_type=code&"));
         assert!(u.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"));
         assert!(u.contains("scope=user-library-read%20user-library-modify%20user-read-private%20playlist-read-private%20playlist-read-collaborative"));
@@ -1186,48 +1151,44 @@ mod tests {
         assert!(u.ends_with("state=st%261"));
     }
 
-    fn view(name: Option<Who>) -> View {
-        View {
-            csrf: "csrf-token".into(),
-            flash: Flash::Ok("<b>x</b>".into()),
-            logged: name,
-            keys: Keys {
-                client_id: "abcd1234clientid".into(),
-                client_secret: "wxyz9876SECRETSECRET".into(),
-                refresh_token: "rtrtRTTOKENVALUE".into(),
-                liked_uri: String::new(),
-            },
-            sources: Sources { client_id: Source::Page, client_secret: Source::Conf, refresh_token: Source::Panel },
-            authorize: Some(authorize_url("abcd1234clientid", "st\"<1")),
-            can_logout: true,
+    fn view(player: Player, keys: bool, own_app: bool, logged: Option<Who>) -> String {
+        let links = keys.then(|| Links {
+            bridge: authorize_url("abcd1234clientid", BRIDGE_URI, "st\"<1.192.168.1.50:8899"),
+            paste: authorize_url("abcd1234clientid", REDIRECT_URI, "st"),
+        });
+        render(&View { csrf: "csrf-token".into(), flash: Flash::Ok("<b>x</b>".into()), logged, own_app, sources: Sources::default(), links, player })
+    }
+
+    #[test]
+    fn newcomer_sees_soloist_and_app_steps_with_links() {
+        let h = view(Player::Missing, false, false, None);
+        for want in [SOLOIST_KEY, SOLOIST_PACKAGE, DASHBOARD, BRIDGE_URI, "Create app", "Web API", "View client secret", "name=csrf value=\"csrf-token\""] {
+            assert!(h.contains(want), "{want}");
         }
+        assert!(!h.contains("Войти через Spotify"), "вход показываем, когда есть ключи");
+        assert!(!h.contains("<b>x</b>"), "сообщения экранируются");
     }
 
     #[test]
-    fn page_escapes_and_hides_secrets() {
-        let html = render(&view(Some(Who::Known("<script>alert(1)</script>".into()))));
-        assert!(!html.contains("<script>alert"));
-        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(!html.contains("<b>x</b>"));
-        assert!(!html.contains("SECRETSECRET") && !html.contains("RTTOKENVALUE"));
-        assert!(!html.contains("clientid\""), "client id must be masked");
-        assert!(html.contains("abcd…") && html.contains("wxyz…"));
-        assert!(html.contains("Spotify: вход выполнен (&lt;script"));
-        assert!(html.contains("главнее"), "panel override is announced");
-        assert!(html.contains("Войти через Spotify") && html.contains("Готово") && html.contains("Сохранить"));
-        assert!(html.contains("name=csrf value=\"csrf-token\""));
-        assert!(html.contains("&amp;state=st%22%3C1"));
-        assert!(!html.contains("state=st\"<1"));
-        assert!(render(&view(None)).contains("Spotify: вход не выполнен"));
-        assert!(render(&view(Some(Who::Unknown))).contains("Spotify: вход выполнен</b>"));
-        assert!(render(&view(Some(Who::Failed))).contains("проверить вход не удалось"));
+    fn next_step_after_keys_is_login_without_copying() {
+        let h = view(Player::Ready, true, true, None);
+        assert!(h.contains("Войти через Spotify") && h.contains("redirect_uri=https%3A%2F%2Fn3d27.github.io%2Fyajarvis-spotify%2F"));
+        assert!(!h.contains("Create app") && !h.contains("Поставьте Soloist") && !h.contains("action=\"/code\""));
+        assert!(h.contains("st%22%3C1.192.168.1.50%3A8899") && !h.contains("st\"<1"));
     }
 
     #[test]
-    fn mask_shows_four_chars() {
-        assert_eq!(mask("abcdefgh"), "abcd…");
-        assert_eq!(mask("abc"), "…");
-        assert_eq!(mask("абвгде"), "абвг…");
+    fn keys_from_soloist_keep_the_old_redirect() {
+        let h = view(Player::Ready, true, false, None);
+        assert!(h.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback") && h.contains("action=\"/code\""));
+        assert!(h.contains(BRIDGE_URI), "подсказка, как обойтись без копирования");
+    }
+
+    #[test]
+    fn done_page_names_the_account_and_escapes_it() {
+        let h = view(Player::Ready, true, true, Some(Who::Known("<script>alert(1)</script>".into())));
+        assert!(h.contains("Готово") && h.contains("&lt;script&gt;alert(1)") && !h.contains("<script>"));
+        assert!(view(Player::Ready, true, true, Some(Who::Failed)).contains("не подтвердил"));
     }
 
     #[test]
@@ -1246,25 +1207,12 @@ mod tests {
     }
 
     #[test]
-    fn startup_line_text() {
-        let l = startup_line(Some("192.168.1.50".parse().unwrap()), 8899);
-        assert_eq!(l, "spotify-плагин: страница входа — http://192.168.1.50:8899");
-        let n = startup_line(None, 8899);
-        assert_eq!(n, "spotify-плагин: страница входа — http://<ip колонки>:8899");
-        for line in [l, n] {
-            for bad in ["активация", "окончен", "прерван", "не открылся"] {
-                assert!(!line.contains(bad));
-            }
-        }
-    }
-
-    #[test]
     fn response_has_no_store_and_security_headers() {
         let r = Response::plain(403, "x").to_bytes();
         let t = String::from_utf8(r).unwrap();
         assert!(!t.contains("Set-Cookie"));
         let c = Response { status: 200, body: String::new(), cookie: Some("abc".into()), location: None };
-        assert!(String::from_utf8(c.to_bytes()).unwrap().contains("Set-Cookie: sid=abc; HttpOnly; SameSite=Strict; Path=/;"));
+        assert!(String::from_utf8(c.to_bytes()).unwrap().contains("Set-Cookie: sid=abc; HttpOnly; SameSite=Lax; Path=/;"));
         assert!(t.starts_with("HTTP/1.1 403 Forbidden\r\n"));
         assert!(t.contains("Cache-Control: no-store\r\n"));
         assert!(t.contains("Content-Security-Policy: default-src 'none'"));
