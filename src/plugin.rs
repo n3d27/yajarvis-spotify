@@ -6,7 +6,7 @@ use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::pick::Kind;
 use crate::relay;
 use crate::soloist::{Op, Reach, Soloist, SpotState};
-use crate::talk::{Mark, Talk, run_start};
+use crate::start::run_start;
 use crate::web;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -31,11 +31,11 @@ const FRESH_FOR: Duration = Duration::from_millis(800);
 const STALE_AFTER: Duration = Duration::from_secs(5);
 /// Сколько держать последнее состояние, пока Soloist отвечает пусто или молчит.
 const HOLD_LAST: Duration = Duration::from_secs(15);
-/// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
-/// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
 /// Ядро спрашивает `state` активного источника раз в секунду; дольше тишины — оно не следит за нами.
 const CORE_FOLLOWS_FOR: Duration = Duration::from_secs(4);
+/// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
 const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
@@ -118,6 +118,8 @@ struct Flags {
     /// снова заиграл в обход Джарвиса (мост Алисы, телефон).
     stopped: Option<Instant>,
     starting: Option<Starting>,
+    /// Последней была пауза (человека или ядра под разговор): смена трека должна включить музыку.
+    paused: bool,
 }
 
 /// Последний опрос Soloist: ядру отвечаем из него, не дожидаясь Soloist.
@@ -149,18 +151,15 @@ struct Plan {
 #[derive(Clone)]
 struct Shared {
     ctx: Arc<Ctx>,
-    talk: Arc<Talk>,
     flags: Arc<Mutex<Flags>>,
     cache: Arc<Cache>,
     /// Команды Soloist по очереди, в фоне: ответ ядру не ждёт их.
     queue: tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)>,
     /// Когда ядро последний раз спрашивало `state`: так оно следит за активным источником.
     polled: Arc<Mutex<Option<Instant>>>,
-    /// Разговор по `volume` ядра, когда звук идёт мимо плагина (пауза вместо приглушения).
-    ducking: Arc<Mutex<music::Ducking>>,
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
     reported_active: Arc<AtomicBool>,
-    /// Звук Soloist идёт через плагин: `volume` приглушает его, как YouTube, без паузы.
+    /// Звук Soloist идёт через плагин: `volume` ядра задаёт его громкость, как у YouTube.
     relay: Option<relay::Volume>,
 }
 
@@ -190,7 +189,6 @@ impl Shared {
         Ok(Plan::new(uri, label, shuffle))
     }
 
-    /// Запуск. Во время разговора не играет сразу, а откладывает на его конец.
     async fn start(&self, plan: Plan) -> Result<Plan, String> {
         let c = &self.ctx;
         if let Some(r) = self.seen_fresh().await.err {
@@ -199,11 +197,8 @@ impl Shared {
         {
             let mut f = self.flags.lock().unwrap();
             f.stopped = None;
+            f.paused = false;
             f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
-        }
-        if self.talk.defer_start(plan.ops.clone(), plan.shuffle) {
-            self.flags.lock().unwrap().starting = None;
-            return Ok(plan);
         }
         match run_start(c.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
             Ok(()) => Ok(plan),
@@ -296,11 +291,32 @@ impl Shared {
             return Err(e);
         }
         match &op {
-            Op::Pause => self.assume("paused"),
-            Op::Resume | Op::Play(_) => self.assume("playing"),
+            Op::Pause => {
+                self.assume("paused");
+                let mut f = self.flags.lock().unwrap();
+                f.paused = true;
+                f.starting = None;
+            }
+            Op::Resume | Op::Play(_) => {
+                self.assume("playing");
+                self.flags.lock().unwrap().paused = false;
+            }
             _ => {}
         }
         let _ = self.queue.send((self.ctx.soloist.clone(), op));
+        Ok(())
+    }
+
+    /// Следующий или предыдущий трек. С паузы — ещё и включить: ядро 0.11 ставит паузу само, пока
+    /// слушает «следующий», а после смены трека музыку уже не возвращает.
+    async fn skip(&self, op: Op) -> Result<(), String> {
+        let paused = self.flags.lock().unwrap().paused
+            || self.seen_fresh().await.sp.is_some_and(|sp| sp.status == "paused");
+        self.transport(op).await?;
+        if paused {
+            self.flags.lock().unwrap().stopped = None;
+            self.transport(Op::Resume).await?;
+        }
         Ok(())
     }
 
@@ -339,7 +355,6 @@ impl Shared {
             f.stopped = None;
         }
         View {
-            held: self.talk.holds(),
             stopped: f.stopped.is_some(),
             starting: f.starting.as_ref().map(|s| format!("«{}»", s.label)),
         }
@@ -428,27 +443,19 @@ impl Shared {
             // Голосовое «следующий» ядро шлёт как `related`: пока Spotify играет — следующий трек.
             Req::Related if self.seen_fresh().await.sp.is_some_and(|s| matches!(s.status.as_str(), "playing" | "paused")) => {
                 // Ядро делает из ответа на `related` фразу «Включил «…».»; готовая фраза идёт как есть.
-                self.transport(Op::Next).await.map(|()| json!("Включил следующий трек."))
+                self.skip(Op::Next).await.map(|()| json!("Включил следующий трек."))
             }
             Req::Related => self.play(Want::Wave, "").await.map(Plan::track),
             Req::Enqueue { query } => match self.plan(Want::Find(Kind::Track), &query).await {
                 Ok(p) => self.transport(Op::Queue(p.uri.clone())).await.map(|()| p.track()),
                 Err(e) => Err(e),
             },
-            Req::Pause => {
-                self.talk.user_paused();
-                self.transport(Op::Pause).await.map(|()| json!(true))
-            }
+            Req::Pause => self.transport(Op::Pause).await.map(|()| json!(true)),
             Req::Resume => {
                 self.flags.lock().unwrap().stopped = None;
-                if self.talk.defer_start(vec![Op::Resume], None) {
-                    Ok(json!(true))
-                } else {
-                    self.transport(Op::Resume).await.map(|()| json!(true))
-                }
+                self.transport(Op::Resume).await.map(|()| json!(true))
             }
             Req::Stop => {
-                self.talk.user_paused();
                 {
                     let mut f = self.flags.lock().unwrap();
                     f.stopped = Some(Instant::now());
@@ -460,20 +467,8 @@ impl Shared {
                 }
                 Ok(json!(true))
             }
-            Req::Next | Req::Prev => {
-                let op = if req == Req::Next { Op::Next } else { Op::Prev };
-                // Со стоящей паузы Soloist может начать играть сам: во время разговора ничего
-                // не делаем сразу. Смена трека и (если пауза наша) возобновление — на его конец.
-                let mut ops = vec![op.clone()];
-                if self.talk.paused_by_us() {
-                    ops.push(Op::Resume);
-                }
-                if self.talk.defer_start(ops, None) {
-                    Ok(json!(true))
-                } else {
-                    self.transport(op).await.map(|()| json!(true))
-                }
-            }
+            Req::Next => self.skip(Op::Next).await.map(|()| json!(true)),
+            Req::Prev => self.skip(Op::Prev).await.map(|()| json!(true)),
             Req::Seek { delta, abs } => {
                 let pos = self.seen().sp.map_or(0, |s| s.pos_ms);
                 match music::seek_target(pos, delta, abs) {
@@ -488,22 +483,15 @@ impl Shared {
         out.map(Done::Value)
     }
 
-    /// RPC `volume`: ядро приглушает музыку на время разговора. Со звуком через плагин —
-    /// приглушаем, как YouTube; без него Soloist занимает динамик, и остаётся только пауза.
+    /// RPC `volume`: громкость музыки от ядра (ползунок «Громкость музыки»). Действует, когда звук
+    /// идёт через плагин. Паузу под разговор ядро ставит само, обычными `pause` и `resume`.
     /// Громкость Soloist не трогаем: volsync.sh на колонке связывает её с громкостью Алисы.
     fn volume(&self, params: &Value) {
-        if let Some(v) = params.get("v") {
-            eprintln!("spotify-плагин: громкость от ядра {v}");
-        }
+        let Some(v) = params.get("v").and_then(Value::as_f64) else { return };
+        eprintln!("spotify-плагин: громкость от ядра {v}");
         if let Some(vol) = &self.relay {
-            if let Some(v) = params.get("v").and_then(Value::as_f64) {
-                vol.set(v as f32);
-            }
-            return;
+            vol.set(v as f32);
         }
-        let Some(talking) = self.ducking.lock().unwrap().feed(params) else { return };
-        let mark = if talking { Mark::Start } else { Mark::End };
-        self.talk.handle(mark, self.ctx.soloist.clone());
     }
 
     /// Следит ли ядро за Spotify сейчас.
@@ -540,11 +528,12 @@ impl Shared {
             }
             Control::What => state["status"].as_str().unwrap_or("").to_string(),
             Control::Pause => {
-                self.talk.user_paused();
+                self.flags.lock().unwrap().paused = true;
                 let _ = self.queue.send((soloist, Op::Pause));
                 "Пауза.".into()
             }
             Control::Resume => {
+                self.flags.lock().unwrap().paused = false;
                 let _ = self.queue.send((soloist, Op::Resume));
                 "Продолжаю.".into()
             }
@@ -573,7 +562,7 @@ impl Shared {
                     return None;
                 }
                 let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
-                if sp.status != "playing" && !self.talk.holds() {
+                if sp.status != "playing" {
                     return None;
                 }
                 let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
@@ -700,20 +689,18 @@ impl SpotifyPlugin {
         let (relay_volume, relay_task) = match relay_setup(settings) {
             Some((capture, aplay)) => {
                 let v = relay::Volume::default();
-                eprintln!("spotify-плагин: звук Spotify через плагин — приглушение как у YouTube");
+                eprintln!("spotify-плагин: звук Spotify через плагин");
                 (Some(v.clone()), Some(relay::spawn(capture, v, aplay)))
             }
             None => (None, None),
         };
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
-            talk: Arc::new(Talk::default()),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             queue: spawn_queue(cache),
             relay: relay_volume,
             polled: Arc::new(Mutex::new(None)),
-            ducking: Arc::new(Mutex::new(music::Ducking::default())),
             reported_active: Arc::new(AtomicBool::new(false)),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.

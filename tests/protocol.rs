@@ -333,18 +333,60 @@ async fn unknown_op_is_reported_so_core_falls_back() {
     p.finish().await;
 }
 
+/// Ядро 0.11 на время разговора само шлёт `pause` и ждёт в ответе паузу с тем же треком.
 #[tokio::test(flavor = "current_thread")]
-async fn talk_pauses_and_resumes_but_stays_playing_for_core() {
-    let mut p = harness::start_with("talk", None, json!({})).await;
+async fn voice_pause_of_the_core_is_acknowledged_at_once() {
+    let mut p = harness::start("voicepause", None).await;
     p.playing();
-    p.volume(0.18).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    ms(100).await;
-    // Ядро шлёт `volume`, только пока считает, что музыка играет.
-    let st = p.music("state", json!(null)).await["state"].clone();
-    assert_eq!((st["playing"].clone(), st["paused"].clone()), (json!(true), json!(false)));
-    p.volume(0.95).await;
+    let before = p.music("state", json!(null)).await["state"].clone();
+    let st = p.music("pause", json!(null)).await["state"].clone();
+    assert_eq!((st["active"].clone(), st["paused"].clone(), st["playing"].clone()), (json!(true), json!(true), json!(false)), "{st}");
+    assert_eq!(st["cur"]["ID"], before["cur"]["ID"]);
+    p.music("resume", json!(null)).await;
     assert_eq!(p.wait_log(2).await, ["pause", "play"]);
+    p.finish().await;
+}
+
+/// «Джарвис, следующий»: ядро поставило паузу под разговор, а после `next` само музыку не вернёт.
+#[tokio::test(flavor = "current_thread")]
+async fn next_and_prev_from_pause_start_playing() {
+    for op in ["next", "prev", "related"] {
+        let mut p = harness::start(&format!("skip{op}"), None).await;
+        p.playing();
+        p.music("state", json!(null)).await;
+        p.music("pause", json!(null)).await;
+        let r = p.music(op, json!(null)).await;
+        assert_eq!((r["state"]["playing"].clone(), r["state"]["paused"].clone()), (json!(true), json!(false)), "{op}: {r}");
+        let sent = if op == "related" { "next" } else { op };
+        assert_eq!(p.wait_log(3).await, ["pause", sent, "play"], "{op}");
+        p.finish().await;
+    }
+}
+
+/// Пока музыка играет, лишнего «играй» нет: Soloist не дёргаем.
+#[tokio::test(flavor = "current_thread")]
+async fn next_while_playing_sends_only_next() {
+    let mut p = harness::start("skipplaying", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.music("next", json!(null)).await;
+    assert_eq!(p.wait_log(1).await, ["next"]);
+    ms(300).await;
+    assert_eq!(p.log(), ["next"]);
+    p.finish().await;
+}
+
+/// Паузу под разговор ставит ядро: громкость сама по себе Soloist не останавливает.
+#[tokio::test(flavor = "current_thread")]
+async fn volume_never_pauses_soloist() {
+    let mut p = harness::start("volnopause", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    for v in [0.475, 0.1045, 0.475] {
+        p.volume(v).await;
+    }
+    ms(300).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
     p.finish().await;
 }
 
@@ -398,72 +440,6 @@ async fn related_while_playing_is_next_track() {
     p.finish().await;
 }
 
-/// Ядро 0.10.39 без петли ALSA: музыка при ползунке 50% идёт с громкостью 0.475 — это не разговор.
-#[tokio::test(flavor = "current_thread")]
-async fn quiet_music_level_of_new_core_is_not_talk() {
-    let mut p = harness::start_with("quietlevel", None, json!({})).await;
-    p.playing();
-    p.volume(0.475).await;
-    ms(300).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
-    p.volume(0.1045).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    p.volume(0.475).await;
-    assert_eq!(p.wait_log(2).await, ["pause", "play"]);
-    p.finish().await;
-}
-
-/// Переключателя больше нет: старое сохранённое `pause_on_talk: false` не отключает паузу без петли ALSA.
-#[tokio::test(flavor = "current_thread")]
-async fn old_pause_off_setting_is_ignored() {
-    let mut p = harness::start_with("talkoff", None, json!({"pause_on_talk": false})).await;
-    p.playing();
-    p.volume(0.18).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn user_pause_mid_talk_is_not_undone() {
-    let mut p = harness::start_with("talkuser", None, json!({})).await;
-    p.playing();
-    p.volume(0.18).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    p.music("pause", json!(null)).await;
-    assert_eq!(p.wait_log(2).await, ["pause", "pause"]);
-    p.volume(0.95).await;
-    ms(400).await;
-    assert_eq!(p.log(), ["pause", "pause"]);
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn resume_during_talk_waits_for_the_end() {
-    let mut p = harness::start_with("resume", None, json!({})).await;
-    p.volume(0.18).await;
-    ms(300).await;
-    assert_eq!(p.music("resume", json!(null)).await["value"], true);
-    ms(300).await;
-    assert!(p.log().is_empty(), "{:?}", p.log());
-    p.volume(0.95).await;
-    assert_eq!(p.wait_log(1).await, ["play"]);
-    p.finish().await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn next_during_talk_makes_no_sound_before_the_end() {
-    let mut p = harness::start_with("nexttalk", None, json!({})).await;
-    p.playing();
-    p.volume(0.18).await;
-    assert_eq!(p.wait_log(1).await, ["pause"]);
-    p.music("next", json!(null)).await;
-    ms(300).await;
-    assert_eq!(p.log(), ["pause"]);
-    p.volume(0.95).await;
-    assert_eq!(p.wait_log(3).await, ["pause", "next", "play"]);
-    p.finish().await;
-}
-
 /// Заглушка вышедшего из Spotify Soloist: `Error: not logged in`, код 3.
 fn logged_out(solo: &std::path::Path) {
     std::fs::write(solo.join("bin/soloist"), "#!/bin/sh\necho 'Error: not logged in' >&2\nexit 3\n").unwrap();
@@ -498,7 +474,7 @@ async fn logged_out_names_the_device_from_settings() {
 fn settings_json_is_valid_manifest() {
     let m: serde_json::Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
     for (k, v) in [("id", "spotify"), ("name", "Spotify"), ("kind", "rust"), ("arch", "arm64"), ("category", "media"),
-        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.10.28"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
+        ("icon", "music"), ("main", "spotify-plugin"), ("min_core", "0.11.0"), ("homepage", "https://github.com/n3d27/yajarvis-spotify")] {
         assert_eq!(m[k], v, "{k}");
     }
     assert_eq!(m["api"], 1);
@@ -508,7 +484,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(keys, ["login_page"]);
     assert_eq!(m["settings"][0]["type"], "bool");
     assert_eq!(m["settings"][0]["default"], true);
-    assert_eq!(m["version"], "0.3.3");
+    assert_eq!(m["version"], "0.3.4");
     // Панель выводит описание простым текстом, а подпись переключателя — жирной отдельной строкой:
     // адрес страницы живёт в подписи.
     let label = m["settings"][0]["label"].as_str().unwrap();
@@ -547,9 +523,9 @@ async fn slow_soloist_never_delays_answers() {
     p.finish().await;
 }
 
-/// Звук Soloist через плагин: `volume` ядра приглушает звук, как у YouTube, и паузы нет.
+/// Звук Soloist через плагин: `volume` ядра задаёт громкость, как у YouTube.
 #[tokio::test(flavor = "current_thread")]
-async fn relay_mode_ducks_instead_of_pausing() {
+async fn relay_applies_core_volume() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("spotify-relay-proto-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
