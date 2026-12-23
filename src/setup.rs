@@ -92,6 +92,15 @@ impl Setup {
 
     /// Начинает установку в фоне. Второе нажатие, пока идёт первая, ничего не делает.
     pub fn start(&self, order: Order) {
+        self.spawn(order, None);
+    }
+
+    /// Soloist уже стоит, но ключ не тот: меняет ключ в его `start.sh` и перезапускает.
+    pub fn change_key(&self, order: Order, script: PathBuf) {
+        self.spawn(order, Some(script));
+    }
+
+    fn spawn(&self, order: Order, installed: Option<PathBuf>) {
         {
             let mut s = self.stage.lock().unwrap();
             if matches!(*s, Stage::Running(_)) {
@@ -101,7 +110,10 @@ impl Setup {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let result = me.run(&order).await;
+            let result = match &installed {
+                Some(script) => me.rekey(script, &order).await,
+                None => me.run(&order).await,
+            };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
                 Ok(()) => {
@@ -136,7 +148,16 @@ impl Setup {
 
         self.say("Распаковываю");
         let package = work.join(PACKAGE);
-        let ok = tokio::process::Command::new("tar").arg("xzf").arg(&package).arg("-C").arg(&work).env("PATH", PATH).stdin(Stdio::null()).status().await;
+        // busybox tar на колонке собран без gzip: распаковываем отдельной программой.
+        let ok = tokio::process::Command::new("sh")
+            .args(["-c", "gunzip -c \"$1\" | tar xf - -C \"$2\"", "sh"])
+            .arg(&package)
+            .arg(&work)
+            .env("PATH", PATH)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
         if !ok.is_ok_and(|s| s.success()) {
             return Err(plain("пакет не распаковался".into()));
         }
@@ -177,20 +198,35 @@ impl Setup {
         if have != want { Err("контрольная сумма пакета не сошлась, ставить его нельзя. Попробуйте снова".into()) } else { Ok(()) }
     }
 
+    async fn rekey(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
+        let plain = |why: &str| (why.to_string(), String::new());
+        self.say("Меняю ключ и перезапускаю Soloist");
+        std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
+        let old = std::fs::read_to_string(script).map_err(|_| plain("не нашёл настройки Soloist"))?;
+        let new = with_key(&old, &order.key).ok_or_else(|| plain("не нашёл ключ в настройках Soloist"))?;
+        replace_script(script, &new).map_err(|_| plain("не удалось записать настройки Soloist"))?;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(script);
+        self.execute(cmd, "").await
+    }
+
     async fn install(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
-        let log = self.env.work.join("install.log");
-        let out = std::fs::File::create(&log).map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
-        let err = out.try_clone().map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         // Ответы на вопросы установщика: ключи поиска для Алисы (или пропустить) и прокси по его же совету.
         let answers = match &order.app {
             Some((id, secret)) => format!("{id}\n{secret}\n\n"),
             None => "\n\n".to_string(),
         };
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(script).args(["--linear", "--", &order.key, &order.name]).current_dir(script.parent().unwrap_or(Path::new("/")));
+        self.execute(cmd, &answers).await
+    }
+
+    async fn execute(&self, mut cmd: tokio::process::Command, answers: &str) -> Result<(), (String, String)> {
+        let log = self.env.work.join("install.log");
+        let out = std::fs::File::create(&log).map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
+        let err = out.try_clone().map_err(|_| ("не удалось начать установку".to_string(), String::new()))?;
         // Вывод — в файл, а не в канал: Soloist остаётся работать и держал бы канал открытым.
-        let mut child = tokio::process::Command::new("sh")
-            .arg(script)
-            .args(["--linear", "--", &order.key, &order.name])
-            .current_dir(script.parent().unwrap_or(Path::new("/")))
+        let mut child = cmd
             .env("PATH", PATH)
             .env("HOME", "/root")
             .stdin(Stdio::piped())
@@ -217,6 +253,32 @@ impl Setup {
 }
 
 const PATH: &str = "/bin:/usr/bin:/sbin:/usr/sbin";
+
+/// `start.sh` с новым ключом; `None` — строки с ключом в нём нет.
+fn with_key(script: &str, key: &str) -> Option<String> {
+    let mut found = false;
+    let mut out = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        if !found && line.starts_with("API_KEY=") {
+            found = true;
+            out.push_str(&format!("API_KEY=\"{key}\"\n"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    found.then_some(out)
+}
+
+/// Замена целиком: оборванная запись не должна оставить Soloist без `start.sh`. Внутри ключ, поэтому 0700.
+fn replace_script(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("sh.new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
 
 fn checksum(sums: &str, file: &str) -> Option<String> {
     let line = sums.lines().find(|l| l.split_whitespace().nth(1).is_some_and(|f| f.trim_start_matches('*') == file))?;
@@ -301,6 +363,13 @@ mod tests {
         let sums = format!("{a}  other-{PACKAGE}\n{b}  {PACKAGE}\n");
         assert_eq!(checksum(&sums, PACKAGE), Some("b".repeat(64)));
         assert_eq!(checksum("123  soloist-station-lite.tar.gz", PACKAGE), None);
+    }
+
+    #[test]
+    fn only_the_key_line_changes() {
+        let s = "a\nAPI_KEY=\"old\"\n    -k \"$API_KEY\" \\\nz";
+        assert_eq!(with_key(s, "new").unwrap(), "a\nAPI_KEY=\"new\"\n    -k \"$API_KEY\" \\\nz");
+        assert_eq!(with_key("exec soloist -k old", "new"), None);
     }
 
     #[test]

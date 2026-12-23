@@ -602,7 +602,17 @@ pub fn render(v: &View) -> String {
 <details><summary>Что именно будет установлено</summary><p>Пакет <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a> с GitHub: внутри официальный плеер Spotify и мост к кнопкам колонки. Это сторонний проект, не часть плагина и YaJarvis. Он займёт около 35 МБ, добавится в автозапуск, и музыку из Spotify сможет включать ещё и Алиса. Если Spotify из вашей сети недоступен, установщик включит свой прокси.</p></details></section>"
             ));
         }
-        Player::LoggedOut => o.push_str("<section><h2>Подключите колонку</h2><p>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку. Это нужно один раз.</p><a class=\"btn sec\" href=\"/\">Проверить снова</a></section>"),
+        Player::LoggedOut => {
+            o.push_str("<section><h2>Подключите колонку</h2><p>На телефоне откройте Spotify, включите любой трек, нажмите значок устройств и выберите колонку. Это нужно один раз.</p>");
+            if let Stage::Failed(why, _) = &v.stage {
+                o.push_str(&format!("<div class=err>Не получилось: {}.</div>", e(why)));
+            }
+            o.push_str(&format!(
+                "<a class=\"btn sec\" href=\"/\">Проверить снова</a>\
+<details><summary>Колонка не подключается? Проверьте ключ</summary><p>Правильный ли ключ, Soloist узнаёт только при подключении. Скопируйте его ещё раз с <a href=\"{SOLOIST_KEY}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard/soloist</a>.</p>\
+<form method=post action=\"/soloist\"><input type=hidden name=csrf value=\"{csrf}\"><label for=key>Ключ Soloist</label><input id=key name=key type=password autocomplete=off maxlength=200 required><button type=submit>Поменять ключ</button></form></details></section>"
+            ));
+        }
         Player::Ready | Player::Unknown => {}
     }
 
@@ -943,7 +953,14 @@ impl Login {
         let app = keys.can_search().then(|| (keys.client_id.clone(), keys.client_secret.clone()));
         match Order::new(form_get(form, "key"), form_get(form, "name"), app) {
             Ok(order) => {
-                self.setup.start(order);
+                // Уже стоит — второй раз качать незачем, меняем только ключ.
+                let dir = keys::soloist_dir(&self.settings.lock().unwrap());
+                let script = std::path::Path::new(&dir).join("start.sh");
+                if script.is_file() {
+                    self.setup.change_key(order, script);
+                } else {
+                    self.setup.start(order);
+                }
                 Flash::None
             }
             Err(e) => Flash::Err(e.into()),

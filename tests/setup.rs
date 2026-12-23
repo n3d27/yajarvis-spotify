@@ -110,3 +110,25 @@ async fn page_starts_install_and_shows_the_reason_without_the_key() {
     assert!(page.contains("Не получилось: Архитектура не поддерживается.") && page.contains("Установить Soloist"), "{page}");
     assert!(!page.contains(KEY) && page.contains("ключ …"), "ключ на страницу не попадает");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn wrong_key_is_replaced_without_installing_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, dir) = setup("rekey", "#!/bin/sh\ntouch @DIR@/ran\n", None).await;
+    let solo = dir.join("solo");
+    std::fs::create_dir_all(&solo).unwrap();
+    let start = solo.join("start.sh");
+    std::fs::write(&start, format!("#!/bin/sh\nAPI_KEY=\"spak_old-old-old-old\"\necho \"$API_KEY\" > {}/started\nsleep 20 &\n", dir.display())).unwrap();
+    let settings = serde_json::from_value(serde_json::json!({"soloist_dir": solo.display().to_string()})).unwrap();
+    let l = Arc::new(Login::new(dir.clone(), settings, Default::default(), Box::new(|_| {})).with_setup(s.clone()));
+    let (addr, _h) = login::serve(l.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
+    let body = format!("csrf={}&key={KEY}", l.csrf());
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = "POST /soloist HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded";
+    c.write_all(format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+    let _ = c.read_to_end(&mut Vec::new()).await;
+    assert_eq!(finish(&s).await, Stage::Done);
+    assert_eq!(std::fs::read_to_string(dir.join("started")).unwrap(), format!("{KEY}\n"));
+    assert_eq!(std::fs::metadata(&start).unwrap().permissions().mode() & 0o777, 0o700);
+    assert!(!dir.join("ran").exists() && !solo.join("start.sh.new").exists());
+}
