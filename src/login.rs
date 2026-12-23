@@ -547,7 +547,7 @@ h2+form,h2+.card,h2+.msg{margin-top:20px}.sure{border-top:1px solid var(--line);
 kbd{font:inherit;font-size:14px;font-weight:600;background:var(--soft);border:1px solid var(--line);border-radius:6px;padding:1px 7px;white-space:nowrap}code.copy{display:block;margin:8px 0 0;padding:10px 12px;border-radius:8px;background:var(--soft);border:1px dashed #4a4a53;font:14px/1.4 ui-monospace,Menlo,Consolas,monospace;word-break:break-all;user-select:all;-webkit-user-select:all}\
 form,.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin:0 0 16px}form>:last-child,.card>:last-child{margin-bottom:0}label{display:block;margin:0 0 16px;font-size:14px;font-weight:600}label small{font-weight:400;color:var(--dim);font-size:13px}input:not([type=checkbox]),textarea{display:block;width:100%;margin-top:6px;background:var(--bg);color:var(--text);border:1px solid #3a3a42;border-radius:8px;padding:11px 12px;font:inherit;font-weight:400}label.check{display:flex;gap:12px;align-items:flex-start}label.check input{width:18px;height:18px;margin:2px 0 0;flex:none;accent-color:var(--red)}label.check small{display:block}\
 button,a.btn{display:block;width:100%;background:var(--green);color:#06210f;border:0;border-radius:10px;padding:13px 18px;font:inherit;font-weight:700;text-align:center;text-decoration:none;cursor:pointer}button:hover,a.btn:hover{background:#3be477;color:#06210f}button.sec,a.sec{background:var(--soft);color:var(--text);border:1px solid var(--line)}button.sec:hover,a.sec:hover{background:#2d2d33;color:var(--text)}button.del{background:transparent;color:var(--red);border:1px solid var(--red)}button.del:hover{background:#2c1917;color:var(--red)}\
-.msg{border-radius:10px;padding:12px 16px;margin:0 0 24px;background:#16241b;border:1px solid #265c39}.msg.bad{background:#2c1917;border-color:#6d322d}.now{font-size:18px;font-weight:600;color:var(--green)}details{margin:0 0 12px}summary{cursor:pointer;color:var(--dim);font-size:15px;padding:4px 0}summary:hover{color:var(--text)}details[open]>summary{margin-bottom:10px}pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--dim)}footer{margin-top:32px;padding-top:16px;border-top:1px solid var(--line);color:var(--dim);font-size:14px}\
+.msg{border-radius:10px;padding:12px 16px;margin:0 0 24px;background:#16241b;border:1px solid #265c39}.msg.bad{background:#2c1917;border-color:#6d322d}.now{font-size:18px;font-weight:600;color:var(--green)}details{margin:0 0 12px}summary{cursor:pointer;color:var(--dim);font-size:15px;padding:4px 0}summary:hover{color:var(--text)}details[open]>summary{margin-bottom:10px}pre{white-space:pre-wrap;word-break:break-word;font-size:13px;color:var(--dim)}p,li,summary,small{text-wrap:pretty}.path{display:inline-block}footer p{margin:0 0 4px}footer{margin-top:32px;padding-top:16px;border-top:1px solid var(--line);color:var(--dim);font-size:14px}\
 @media(max-width:520px){main{padding:20px 16px 40px}nav{grid-template-columns:repeat(2,1fr)}h2{font-size:23px}}";
 
 /// Вкладки мастера. Любую можно открыть в любой момент.
@@ -643,7 +643,7 @@ pub fn render(v: &View) -> String {
         Step::Login => login_step(&mut o, v, &csrf, logged),
         Step::Manage => manage_step(&mut o, v, &csrf),
     }
-    o.push_str("<footer>Страница видна только в домашней сети. Она закроется, если час ничего не нажимать; всё сохранённое останется. Открыть снова: панель Джарвиса → Настройки → Плагины → Spotify → «Настроить Spotify».</footer></main></body></html>");
+    o.push_str("<footer><p>Страница видна только в домашней сети.</p><p>Закроется через час без действий. Всё сохранённое останется.</p><p>Открыть снова: <span class=path>панель Джарвиса → Плагины → Spotify → «Настроить Spotify»</span></p></footer></main></body></html>");
     o
 }
 
@@ -1054,7 +1054,7 @@ impl Login {
     /// Кнопки карточки плагина в панели (RPC `panel.action`). `url` — адрес мастера, если порт занят нами.
     pub async fn card_action(&self, action: &str, url: Option<&str>) -> String {
         match (action, url) {
-            ("login", Some(url)) => format!("Откройте в браузере {url} — там установка, вход и удаление по шагам. Страница закроется, если час ничего не нажимать."),
+            ("login", Some(url)) => format!("Откройте в браузере: {url}"),
             ("login", None) => format!("Не получилось открыть страницу входа: порт {PORT} на колонке занят."),
             ("status", _) => {
                 self.refresh_name().await;
