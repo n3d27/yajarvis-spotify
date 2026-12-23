@@ -25,6 +25,8 @@ pub enum Req {
     PlayLiked { shuffle: bool },
     PlayPlaylist { id: String, query: String, shuffle: bool },
     Related,
+    /// Альбом, плейлист или лайки целиком в очередь.
+    QueueList,
     Enqueue { query: String, title: String },
     Library { refresh: bool },
     Items { id: String, refresh: bool },
@@ -36,8 +38,8 @@ pub enum Req {
     Stop,
     Next,
     Prev,
-    /// Секунды: `abs` — позиция, `delta` — сдвиг.
-    Seek { delta: Option<f64>, abs: Option<f64> },
+    /// Секунды: `delta` — сдвиг, а с `abs` — сама позиция.
+    Seek { delta: Option<f64>, abs: bool },
     Repeat(bool),
     Like { on: bool, id: String },
     State,
@@ -59,6 +61,7 @@ pub fn parse(params: &Value) -> Req {
     match op {
         "play" => Req::Play { query: s(a, "query") },
         "play_id" => Req::PlayId { id: s(a, "id"), title: s(a, "title") },
+        "play_liked" | "play_playlist" | "play_album" if b(a, "queue", false) => Req::QueueList,
         "play_liked" => Req::PlayLiked { shuffle: b(a, "shuffle", false) },
         "play_playlist" => Req::PlayPlaylist { id: s(a, "id"), query: s(a, "query"), shuffle: b(a, "shuffle", false) },
         "play_album" => Req::PlayPlaylist { id: s(a, "id"), query: s(a, "title"), shuffle: b(a, "shuffle", false) },
@@ -73,7 +76,7 @@ pub fn parse(params: &Value) -> Req {
         "stop" => Req::Stop,
         "next" => Req::Next,
         "prev" => Req::Prev,
-        "seek" => Req::Seek { delta: a.get("delta").and_then(Value::as_f64), abs: a.get("abs").and_then(Value::as_f64) },
+        "seek" => Req::Seek { delta: a.get("delta").and_then(Value::as_f64), abs: b(a, "abs", false) },
         "repeat" => Req::Repeat(b(a, "on", true)),
         "like" => Req::Like { on: b(a, "liked", true), id: s(a, "id") },
         "state" => Req::State,
@@ -82,14 +85,10 @@ pub fn parse(params: &Value) -> Req {
     }
 }
 
-/// Позиция для `seek` в мс: `abs` главнее `delta`; не меньше нуля.
-pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: Option<f64>) -> Option<u64> {
-    let secs = match (abs, delta) {
-        (Some(a), _) => a,
-        (None, Some(d)) => pos_ms as f64 / 1000.0 + d,
-        (None, None) => return None,
-    };
-    Some((secs.max(0.0) * 1000.0) as u64)
+/// Позиция для `seek` в мс, не меньше нуля.
+pub fn seek_target(pos_ms: u64, delta: Option<f64>, abs: bool) -> Option<u64> {
+    let from = if abs { 0.0 } else { pos_ms as f64 / 1000.0 };
+    Some(((from + delta?).max(0.0) * 1000.0) as u64)
 }
 
 /// Что плагин знает сверх Soloist.
@@ -342,7 +341,8 @@ mod tests {
             Req::PlayPlaylist { id: "".into(), query: "рок".into(), shuffle: false }
         );
         assert_eq!(parse(&json!({"op":"pause","args":null})), Req::Pause);
-        assert_eq!(parse(&json!({"op":"seek","args":{"delta":-10}})), Req::Seek { delta: Some(-10.0), abs: None });
+        assert_eq!(parse(&json!({"op":"seek","args":{"delta":-10}})), Req::Seek { delta: Some(-10.0), abs: false });
+        assert_eq!(parse(&json!({"op":"seek","args":{"delta":30.0,"abs":true}})), Req::Seek { delta: Some(30.0), abs: true });
         assert_eq!(parse(&json!({"op":"repeat","args":{"on":false}})), Req::Repeat(false));
         assert_eq!(parse(&json!({"op":"like","args":{"liked":false}})), Req::Like { on: false, id: "".into() });
         assert_eq!(parse(&json!({"op":"propose","args":{"query":"x"}})), Req::Unknown("propose".into()));
@@ -350,11 +350,12 @@ mod tests {
     }
 
     #[test]
-    fn seek_target_abs_wins_and_clamps() {
-        assert_eq!(seek_target(12_000, Some(10.0), None), Some(22_000));
-        assert_eq!(seek_target(12_000, Some(-30.0), None), Some(0));
-        assert_eq!(seek_target(12_000, Some(10.0), Some(5.0)), Some(5_000));
-        assert_eq!(seek_target(12_000, None, None), None);
+    fn seek_target_shifts_or_sets_and_clamps() {
+        assert_eq!(seek_target(12_000, Some(10.0), false), Some(22_000));
+        assert_eq!(seek_target(12_000, Some(-30.0), false), Some(0));
+        assert_eq!(seek_target(12_000, Some(5.0), true), Some(5_000));
+        assert_eq!(seek_target(12_000, Some(0.0), true), Some(0));
+        assert_eq!(seek_target(12_000, None, true), None);
     }
 
     #[test]

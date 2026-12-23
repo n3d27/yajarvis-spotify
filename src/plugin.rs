@@ -43,6 +43,8 @@ const HOLD_LAST: Duration = Duration::from_secs(15);
 const CORE_FOLLOWS_FOR: Duration = Duration::from_secs(4);
 /// После «стоп» столько ждём, пока пауза дойдёт до Soloist, прежде чем верить его «играет».
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// Дольше этого не держим голос Джарвиса: ядро ждёт паузу 1,4 с, а без подтверждения потом не вернёт музыку.
+const RELEASE_WAIT: Duration = Duration::from_secs(1);
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
@@ -52,6 +54,7 @@ const NOTHING: &str = "Spotify сейчас ничего не играет.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
 const LOGGED_OUT_TAIL: &str = " — один раз, дальше колонка войдёт сама.";
+const QUEUE_LIST: &str = "Spotify не умеет ставить в очередь альбом или плейлист целиком. Добавьте треки по одному.";
 const UNKNOWN: &str = "Spotify: неизвестная команда.";
 /// Рабочий каталог плагина: здесь лежат `token.json` и `creds.json`.
 const DATA_DIR: &str = ".";
@@ -130,6 +133,13 @@ struct Flags {
     paused: bool,
 }
 
+/// Пауза в работе: с её отправки до опроса после неё. Всё это время музыка для ядра на паузе.
+struct Pausing {
+    at: Instant,
+    /// Soloist выполнил паузу и отпустил динамик.
+    released: bool,
+}
+
 /// Последний опрос Soloist: ядру отвечаем из него, не дожидаясь Soloist.
 #[derive(Clone, Default)]
 struct Seen {
@@ -169,6 +179,11 @@ struct Shelf {
 }
 
 impl Shelf {
+    /// Ответ с ошибкой («войдите в Spotify», сбой сети) не запоминаем: в следующий раз спросим снова.
+    fn set_library(&mut self, v: Value) {
+        self.library = v["error"].as_str().unwrap_or("").is_empty().then(|| (Instant::now(), v));
+    }
+
     fn set_liked(&mut self, tracks: Vec<Value>) {
         self.liked_ids = tracks.iter().filter_map(|t| t["ID"].as_str().map(String::from)).collect();
         self.liked = Some((Instant::now(), tracks));
@@ -208,8 +223,7 @@ struct Shared {
     polled: Arc<Mutex<Option<Instant>>>,
     /// Что последним сказали ядру в `state`: активен ли Spotify (для журнала).
     reported_active: Arc<AtomicBool>,
-    /// Пауза отправлена, но Soloist её ещё не выполнил и держит динамик.
-    releasing: Arc<AtomicBool>,
+    pausing: Arc<Mutex<Option<Pausing>>>,
 }
 
 impl Shared {
@@ -249,6 +263,7 @@ impl Shared {
             f.paused = false;
             f.starting = Some(Starting { label: plan.label.clone(), uri: plan.uri.clone(), at: Instant::now(), patience: STARTING_FOR });
         }
+        *self.pausing.lock().unwrap() = None;
         match run_start(c.soloist.clone(), plan.ops.clone(), plan.shuffle).await {
             Ok(()) => Ok(plan),
             // Soloist принял запуск, но завис: ждём его дольше, а ядро продолжает следить за Spotify.
@@ -304,7 +319,13 @@ impl Shared {
 
     /// Состояние без ожидания: из кэша; несвежий кэш обновляется в фоне.
     fn seen(&self) -> Seen {
-        let seen = self.cache.seen.lock().unwrap().clone();
+        let mut seen = self.cache.seen.lock().unwrap().clone();
+        // Опрос, попавший до паузы, ещё видит «играет»: ядро решило бы, что паузы не было.
+        if self.pausing.lock().unwrap().is_some()
+            && let Some(sp) = seen.sp.as_mut()
+        {
+            sp.status = "paused".into();
+        }
         if seen.at.is_none_or(|t| t.elapsed() >= FRESH_FOR) {
             let me = self.clone();
             tokio::spawn(async move { me.refresh().await });
@@ -342,7 +363,7 @@ impl Shared {
         match &op {
             Op::Pause => {
                 if self.seen().sp.is_some_and(|sp| sp.status == "playing") {
-                    self.releasing.store(true, Ordering::Release);
+                    *self.pausing.lock().unwrap() = Some(Pausing { at: Instant::now(), released: false });
                 }
                 self.assume("paused");
                 let mut f = self.flags.lock().unwrap();
@@ -350,7 +371,7 @@ impl Shared {
                 f.starting = None;
             }
             Op::Resume | Op::Play(_) => {
-                self.releasing.store(false, Ordering::Release);
+                *self.pausing.lock().unwrap() = None;
                 self.assume("playing");
                 self.flags.lock().unwrap().paused = false;
             }
@@ -423,7 +444,7 @@ impl Shared {
         }
         let base = web::Base::default();
         let v = Api { keys: &c.keys, base: &base, store: &c.store }.library().await.map_err(|e| fail(&e))?;
-        self.shelf.lock().unwrap().library = Some((Instant::now(), v.clone()));
+        self.shelf.lock().unwrap().set_library(v.clone());
         Ok(v)
     }
 
@@ -467,7 +488,7 @@ impl Shared {
         let sp = self.seen().sp;
         let view = self.view(sp.as_ref());
         let mut state = music::remote(sp.as_ref(), &view);
-        if self.releasing.load(Ordering::Acquire) {
+        if self.pausing.lock().unwrap().as_ref().is_some_and(|p| !p.released && p.at.elapsed() < RELEASE_WAIT) {
             // Голос Джарвиса и Soloist не делят динамик: ядро переспросит и заговорит, когда он свободен.
             state["pcm_released"] = json!(false);
         }
@@ -587,6 +608,7 @@ impl Shared {
                 Ok(p) => self.transport(Op::Queue(p.uri.clone())).await.map(|()| p.track()),
                 Err(e) => Err(e),
             },
+            Req::QueueList => Err(QUEUE_LIST.into()),
             Req::Pause => self.transport(Op::Pause).await.map(|()| json!(true)),
             Req::Resume => {
                 self.flags.lock().unwrap().stopped = None;
@@ -683,12 +705,17 @@ impl Shared {
         }
         match music::phrase(&text)? {
             Phrase::Shuffle(on) => {
-                // Только пока играет Spotify: иначе «перемешай» не наше.
-                if self.flags.lock().unwrap().stopped.is_some() {
-                    return None;
-                }
+                // Только пока играет Spotify: иначе «перемешай» не наше. Пауза не помеха:
+                // ядро само ставит её, пока слушает команду.
+                let paused = {
+                    let f = self.flags.lock().unwrap();
+                    if f.stopped.is_some() {
+                        return None;
+                    }
+                    f.paused
+                };
                 let sp = tokio::time::timeout(PLAY_REACH_BUDGET, self.seen_within(Duration::ZERO)).await.ok()?.sp?;
-                if sp.status != "playing" {
+                if sp.status != "playing" && !(paused && sp.status == "paused") {
                     return None;
                 }
                 let _ = self.queue.send((self.ctx.soloist.clone(), Op::Shuffle(on)));
@@ -736,13 +763,23 @@ enum Done {
 }
 
 /// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
-fn spawn_queue(cache: Arc<Cache>, releasing: Arc<AtomicBool>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
+fn spawn_queue(cache: Arc<Cache>, pausing: Arc<Mutex<Option<Pausing>>>) -> tokio::sync::mpsc::UnboundedSender<(Arc<Soloist>, Op)> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Arc<Soloist>, Op)>();
     tokio::spawn(async move {
         while let Some((soloist, op)) = rx.recv().await {
             let pause = matches!(op, Op::Pause);
-            if let Err(e) = soloist.cmd(op).await {
-                eprintln!("spotify-плагин: {e}");
+            match soloist.cmd(op).await {
+                Ok(()) if pause => {
+                    if let Some(p) = pausing.lock().unwrap().as_mut() {
+                        p.released = true;
+                        // Опрос мог успеть записать «играет», а ответ после паузы бывает пустым.
+                        if let Some(sp) = cache.seen.lock().unwrap().sp.as_mut() {
+                            sp.status = "paused".into();
+                        }
+                    }
+                }
+                Ok(()) => {}
+                Err(e) => eprintln!("spotify-плагин: {e}"),
             }
             if rx.is_empty() {
                 // Свежее состояние после серии команд, мимо `busy`: опрос мог начаться до команды.
@@ -756,7 +793,7 @@ fn spawn_queue(cache: Arc<Cache>, releasing: Arc<AtomicBool>) -> tokio::sync::mp
                 }
             }
             if pause {
-                releasing.store(false, Ordering::Release);
+                *pausing.lock().unwrap() = None;
             }
         }
     });
@@ -791,6 +828,16 @@ fn normalize(text: &str) -> String {
     n.strip_prefix("джарвис ").map(str::to_string).unwrap_or(n)
 }
 
+/// Страница входа сохранила или удалила ключи: пересобрать их, забыть токены и медиатеку.
+fn keys_changed(state: &Mutex<Shared>, settings: &Map<String, Value>) {
+    let mut g = state.lock().unwrap();
+    let ctx = Ctx::build(settings, Some(g.ctx.soloist.clone()));
+    g.ctx = Arc::new(ctx);
+    // Новая полка, а не очистка старой: в старую ещё могут дописать начатые до входа запросы.
+    g.shelf = Arc::default();
+    web::reset_tokens();
+}
+
 pub struct SpotifyPlugin {
     state: Arc<Mutex<Shared>>,
     login: Arc<Login>,
@@ -800,25 +847,20 @@ pub struct SpotifyPlugin {
 impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>) -> Self {
         let cache = Arc::new(Cache::default());
-        let releasing = Arc::new(AtomicBool::new(false));
+        let pausing = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(Shared {
             ctx: Arc::new(Ctx::build(settings, None)),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
-            queue: spawn_queue(cache, releasing.clone()),
-            releasing,
+            queue: spawn_queue(cache, pausing.clone()),
+            pausing,
             polled: Arc::new(Mutex::new(None)),
             reported_active: Arc::new(AtomicBool::new(false)),
         }));
         // Страница входа сохранила или удалила данные: пересобрать ключи и сбросить кэши токенов.
         let st = state.clone();
-        let on_change: OnChange = Box::new(move |settings| {
-            let mut g = st.lock().unwrap();
-            let ctx = Ctx::build(settings, Some(g.ctx.soloist.clone()));
-            g.ctx = Arc::new(ctx);
-            web::reset_tokens();
-        });
+        let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None) };
         p.apply(settings, true);
@@ -939,5 +981,35 @@ impl Plugin for SpotifyPlugin {
         if let Some(h) = self.server.lock().unwrap().take() {
             h.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_with_an_error_is_asked_again() {
+        let mut shelf = Shelf::default();
+        shelf.set_library(json!({"playlists": [], "error": library::RELOGIN}));
+        assert!(fresh(&shelf.library, false).is_none(), "после входа подсказка «войдите» не должна оставаться");
+        shelf.set_library(json!({"playlists": [], "error": ""}));
+        assert!(fresh(&shelf.library, false).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn another_login_starts_with_an_empty_library() {
+        let mut settings = Map::new();
+        settings.insert("soloist_dir".into(), "/nonexistent-soloist".into());
+        let p = SpotifyPlugin::new(&settings);
+        let old = p.shared();
+        old.shelf.lock().unwrap().set_library(json!({"playlists": [], "error": ""}));
+        old.shelf.lock().unwrap().set_liked(vec![json!({"ID": "spotify:track:a"})]);
+        keys_changed(&p.state, &settings);
+        // Запрос, начатый до входа, дописывает в старую полку, а не в новую.
+        old.shelf.lock().unwrap().set_library(json!({"playlists": [], "error": ""}));
+        let shelf = p.shared().shelf;
+        let shelf = shelf.lock().unwrap();
+        assert!(shelf.library.is_none() && shelf.liked.is_none() && shelf.liked_ids.is_empty());
     }
 }

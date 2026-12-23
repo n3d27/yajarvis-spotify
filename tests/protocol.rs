@@ -253,7 +253,8 @@ async fn transport_ops_reach_soloist() {
     p.music("repeat", json!({"on": false})).await;
     // Фикстура стоит на 62.762 с.
     p.music("seek", json!({"delta": 10})).await;
-    p.music("seek", json!({"abs": 5})).await;
+    // Так шлёт ядро: `abs` — признак, сама позиция в `delta`.
+    p.music("seek", json!({"delta": 5.0, "abs": true})).await;
     assert_eq!(p.wait_log(8).await, ["prev", "next", "pause", "play", "repeat track", "repeat off", "ctl seek 72762", "ctl seek 5000"]);
     p.finish().await;
 }
@@ -437,6 +438,88 @@ async fn panel_plays_albums_playlists_and_queues_by_uri() {
     p.music("play_playlist", json!({"id": "liked", "shuffle": false})).await;
     let log = p.wait_log(5).await;
     assert!(log.contains(&"play spotify:album:xyz".to_string()) && log.iter().any(|l| l.starts_with("play spotify:user:")), "{log:?}");
+    p.finish().await;
+}
+
+/// «В очередь» для целого альбома или плейлиста: Soloist так не умеет. Говорим прямо и не сбиваем музыку.
+#[tokio::test(flavor = "current_thread")]
+async fn queueing_a_whole_list_is_refused_and_keeps_the_music() {
+    let mut p = harness::start("queuelist", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    for (op, args) in [
+        ("play_album", json!({"id": "spotify:album:xyz", "queue": true})),
+        ("play_playlist", json!({"id": "spotify:playlist:xyz", "queue": true})),
+        ("play_liked", json!({"queue": true})),
+    ] {
+        let r = p.music(op, args).await;
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("по одному")), "{op}: {r}");
+        assert_eq!(r["state"]["playing"], true, "{op}: {r}");
+    }
+    ms(300).await;
+    assert!(p.log().is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// «Джарвис, перемешай»: ядро уже поставило музыку на паузу под разговор.
+#[tokio::test(flavor = "current_thread")]
+async fn shuffle_phrase_works_during_voice_pause() {
+    let mut p = harness::start("shufflevoice", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.music("pause", json!(null)).await;
+    assert_eq!(p.wait_log(1).await, ["pause"]);
+    assert_eq!(p.call("command", json!("перемешай")).await["answer"], "Перемешал.");
+    assert_eq!(p.wait_log(2).await, ["pause", "shuffle on"]);
+    p.finish().await;
+}
+
+/// Ядро ждёт паузу 1,4 с и без подтверждения музыку потом не вернёт: медленный Soloist не должен его задержать.
+#[tokio::test(flavor = "current_thread")]
+async fn slow_soloist_does_not_lose_the_voice_pause() {
+    let mut p = harness::start("slowpause", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    let dir = p.solo.display().to_string();
+    std::fs::write(p.solo.join("scripts/control.sh"), format!("sleep 3\necho \"$*\" >> '{dir}/log'\n")).unwrap();
+    let t = std::time::Instant::now();
+    let mut st = p.music("pause", json!(null)).await["state"].clone();
+    while !st["pcm_released"].is_null() {
+        assert!(t.elapsed().as_millis() < 1300, "{st}");
+        ms(60).await;
+        st = p.music("state", json!(null)).await["state"].clone();
+    }
+    assert_eq!(st["paused"], true, "{st}");
+    p.finish().await;
+}
+
+/// Опрос застал музыку до паузы, а сразу после неё Soloist ответил пусто: для ядра это всё равно пауза.
+#[tokio::test(flavor = "current_thread")]
+async fn done_pause_stays_paused_when_soloist_answers_nothing() {
+    let mut p = harness::start("emptypause", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    ms(900).await;
+    let dir = p.solo.display().to_string();
+    std::fs::write(p.solo.join("scripts/control.sh"), format!("sleep 0.5\necho '{{}}' > '{dir}/now.json'\n")).unwrap();
+    p.music("pause", json!(null)).await;
+    ms(900).await;
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((st["paused"].clone(), st["pcm_released"].clone()), (json!(true), json!(null)), "{st}");
+    p.finish().await;
+}
+
+/// Soloist не выполнил паузу: ядро должно увидеть, что музыка играет, а не считать её остановленной.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_pause_is_not_reported_as_paused() {
+    let mut p = harness::start("failedpause", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    std::fs::write(p.solo.join("scripts/control.sh"), "exit 1\n").unwrap();
+    p.music("pause", json!(null)).await;
+    ms(1200).await;
+    let st = p.music("state", json!(null)).await["state"].clone();
+    assert_eq!((st["playing"].clone(), st["paused"].clone()), (json!(true), json!(false)), "{st}");
     p.finish().await;
 }
 
