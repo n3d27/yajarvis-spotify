@@ -552,7 +552,7 @@ pub fn render(v: &View) -> String {
     let csrf = e(&v.csrf);
     let mut o = String::new();
     o.push_str("<!doctype html><html lang=ru><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><meta name=color-scheme content=dark>");
-    if matches!(v.stage, Stage::Running(_)) {
+    if matches!(v.stage, Stage::Running(_)) || (v.stage == Stage::Done && v.player == Player::Missing) {
         o.push_str("<meta http-equiv=refresh content=2>");
     }
     o.push_str("<title>Spotify для Джарвиса</title><style>");
@@ -586,7 +586,7 @@ pub fn render(v: &View) -> String {
                 o.push_str(&format!("<section><h2>Ставлю Soloist</h2><p class=ok>{}…</p><p class=muted>Страница обновляется сама. Колонку не выключайте.</p></section>", e(what)));
             }
         }
-        Player::Missing if v.stage == Stage::Done => o.push_str("<section><h2>Soloist установлен</h2><p>Жду, пока он запустится.</p><a class=\"btn sec\" href=\"/\">Проверить снова</a></section>"),
+        Player::Missing if v.stage == Stage::Done => o.push_str("<section><h2>Soloist установлен</h2><p>Жду, пока он запустится. Страница обновляется сама.</p></section>"),
         Player::Missing => {
             o.push_str("<section><h2>Поставьте Soloist</h2><p>Это плеер Spotify, который играет на самой колонке. Плагин им управляет, без него музыки не будет.</p>");
             if let Stage::Failed(why, log) = &v.stage {
@@ -616,7 +616,7 @@ pub fn render(v: &View) -> String {
         Player::Ready | Player::Unknown => {}
     }
 
-    if matches!(v.stage, Stage::Running(_)) {
+    if matches!(v.stage, Stage::Running(_)) || (v.stage == Stage::Done && v.player == Player::Missing) {
         // Страница сама обновляется: поля ввода ниже сбрасывались бы на полуслове.
         o.push_str("</main></body></html>");
         return o;

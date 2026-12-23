@@ -43,7 +43,7 @@ async fn setup(tag: &str, script: &str, sum: Option<String>) -> (Setup, PathBuf)
     std::fs::create_dir_all(&dir).unwrap();
     let body = package(&dir, &script.replace("@DIR@", &dir.display().to_string()));
     let sum = sum.unwrap_or_else(|| Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect());
-    let env = Env { release: release(body, sum).await, work: dir.join("work"), disk: dir.clone(), check_memory: false };
+    let env = Env { release: release(body, sum).await, work: dir.join("work"), disk: dir.clone(), check_memory: false, settle: Duration::from_millis(300) };
     (Setup::new(env), dir)
 }
 
@@ -70,6 +70,8 @@ async fn installs_with_key_name_and_answers() {
     assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap(), format!("--linear\n--\n{KEY}\nКухня\n"));
     assert_eq!(std::fs::read_to_string(dir.join("answers")).unwrap(), "ID1|SEC1||\n");
     assert!(!dir.join("work").exists(), "временные файлы убраны");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(s.stage(), Stage::Idle, "если Soloist потом удалили, страница снова предложит установку");
 }
 
 #[tokio::test(flavor = "current_thread")]

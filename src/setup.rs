@@ -35,11 +35,13 @@ pub struct Env {
     /// Раздел, на который ставит установщик.
     pub disk: PathBuf,
     pub check_memory: bool,
+    /// Сколько после установки ждать запуска Soloist.
+    pub settle: Duration,
 }
 
 impl Default for Env {
     fn default() -> Self {
-        Env { release: RELEASE.into(), work: "/tmp/soloist-setup".into(), disk: "/data".into(), check_memory: true }
+        Env { release: RELEASE.into(), work: "/tmp/soloist-setup".into(), disk: "/data".into(), check_memory: true, settle: Duration::from_secs(20) }
     }
 }
 
@@ -127,6 +129,12 @@ impl Setup {
                 }
             };
             *me.stage.lock().unwrap() = stage;
+            // «Установлен, запускается» — ненадолго: потом страница верит только самому Soloist.
+            tokio::time::sleep(me.env.settle).await;
+            let mut s = me.stage.lock().unwrap();
+            if *s == Stage::Done {
+                *s = Stage::Idle;
+            }
         });
     }
 
