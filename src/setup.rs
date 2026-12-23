@@ -25,6 +25,7 @@ pub enum Stage {
     /// Почему не вышло и последние строки установщика.
     Failed(String, String),
     Done,
+    Removed,
 }
 
 /// Откуда качать и куда ставить; в тестах подменяется.
@@ -73,6 +74,12 @@ impl Order {
     }
 }
 
+enum Job {
+    Install(Order),
+    Rekey(Order, PathBuf),
+    Remove(PathBuf),
+}
+
 #[derive(Clone)]
 pub struct Setup {
     env: Env,
@@ -94,15 +101,20 @@ impl Setup {
 
     /// Начинает установку в фоне. Второе нажатие, пока идёт первая, ничего не делает.
     pub fn start(&self, order: Order) {
-        self.spawn(order, None);
+        self.spawn(Job::Install(order));
     }
 
     /// Soloist уже стоит, но ключ не тот: меняет ключ в его `start.sh` и перезапускает.
     pub fn change_key(&self, order: Order, script: PathBuf) {
-        self.spawn(order, Some(script));
+        self.spawn(Job::Rekey(order, script));
     }
 
-    fn spawn(&self, order: Order, installed: Option<PathBuf>) {
+    /// Удаляет Soloist его же скриптом `uninstall.sh`.
+    pub fn remove(&self, script: PathBuf) {
+        self.spawn(Job::Remove(script));
+    }
+
+    fn spawn(&self, job: Job) {
         {
             let mut s = self.stage.lock().unwrap();
             if matches!(*s, Stage::Running(_)) {
@@ -112,27 +124,31 @@ impl Setup {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            let result = match &installed {
-                Some(script) => me.rekey(script, &order).await,
-                None => me.run(&order).await,
+            let (done, said, result) = match &job {
+                Job::Install(order) => (Stage::Done, "установлен", me.run(order).await),
+                Job::Rekey(order, script) => (Stage::Done, "перезапущен с новым ключом", me.rekey(script, order).await),
+                Job::Remove(script) => (Stage::Removed, "удалён", me.uninstall(script).await),
             };
             let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
                 Ok(()) => {
-                    eprintln!("spotify-плагин: Soloist установлен");
-                    Stage::Done
+                    eprintln!("spotify-плагин: Soloist {said}");
+                    done
                 }
                 Err((why, log)) => {
-                    eprintln!("spotify-плагин: Soloist не установлен: {why}");
+                    eprintln!("spotify-плагин: Soloist не {said}: {why}");
                     // Установщик ключ не печатает, но на страницу и в журнал он не должен попасть никогда.
-                    Stage::Failed(why, log.replace(&order.key, "…"))
+                    Stage::Failed(why, match &job {
+                        Job::Install(order) | Job::Rekey(order, _) => log.replace(&order.key, "…"),
+                        Job::Remove(_) => log,
+                    })
                 }
             };
             *me.stage.lock().unwrap() = stage;
             // «Установлен, запускается» — ненадолго: потом страница верит только самому Soloist.
             tokio::time::sleep(me.env.settle).await;
             let mut s = me.stage.lock().unwrap();
-            if *s == Stage::Done {
+            if matches!(*s, Stage::Done | Stage::Removed) {
                 *s = Stage::Idle;
             }
         });
@@ -206,6 +222,19 @@ impl Setup {
         if have != want { Err("контрольная сумма пакета не сошлась, ставить его нельзя. Попробуйте снова".into()) } else { Ok(()) }
     }
 
+    async fn uninstall(&self, script: &Path) -> Result<(), (String, String)> {
+        let plain = |why: &str| (why.to_string(), String::new());
+        self.say("Удаляю Soloist");
+        std::fs::create_dir_all(&self.env.work).map_err(|_| plain("не удалось создать временную папку"))?;
+        // Скрипт удаляет и собственную папку, а sh дочитывает файл по ходу дела: запускаем копию.
+        let copy = self.env.work.join("uninstall.sh");
+        std::fs::copy(script, &copy).map_err(|_| plain("не нашёл скрипт удаления"))?;
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg(&copy);
+        self.execute(cmd, "").await?;
+        if script.exists() { Err(plain("файлы Soloist остались на колонке")) } else { Ok(()) }
+    }
+
     async fn rekey(&self, script: &Path, order: &Order) -> Result<(), (String, String)> {
         let plain = |why: &str| (why.to_string(), String::new());
         self.say("Меняю ключ и перезапускаю Soloist");
@@ -254,7 +283,7 @@ impl Setup {
             Ok(_) => Err((reason(&text), text)),
             Err(_) => {
                 let _ = child.kill().await;
-                Err(("установка не закончилась за пять минут".into(), text))
+                Err(("колонка не закончила за пять минут".into(), text))
             }
         }
     }

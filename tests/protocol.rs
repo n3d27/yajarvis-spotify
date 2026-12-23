@@ -485,7 +485,7 @@ async fn library_without_login_explains_what_to_do() {
     let mut p = harness::start("libnologin", None).await;
     let r = p.music("library", json!({"refresh": false})).await;
     assert!(r.get("error").is_none(), "{r}");
-    assert!(r["value"]["error"].as_str().unwrap().contains("Войти в Spotify"), "{r}");
+    assert!(r["value"]["error"].as_str().unwrap().contains("Настроить Spotify"), "{r}");
     assert_eq!(p.music("suggest", json!({"query": "ки"})).await["value"]["suggestions"], json!([]));
     p.finish().await;
 }

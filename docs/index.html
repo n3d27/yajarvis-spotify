@@ -20,7 +20,7 @@
   var ok = state.indexOf(".") > 0 && (home.test(host) || /^[a-z0-9-]{1,63}\.local:8899$/i.test(host));
   var m = document.getElementById("m");
   history.replaceState(null, "", location.pathname);
-  if (!ok) { m.textContent = "Эту страницу открывает сам вход в Spotify. Начните с панели Джарвиса: Настройки → Плагины → Spotify → «Войти в Spotify»."; return; }
+  if (!ok) { m.textContent = "Эту страницу открывает сам вход в Spotify. Начните с панели Джарвиса: Настройки → Плагины → Spotify → «Настроить Spotify»."; return; }
   var out = new URLSearchParams();
   ["code", "error", "state"].forEach(function (k) { if (q.get(k)) out.set(k, q.get(k)); });
   var url = "http://" + host + "/callback?" + out;

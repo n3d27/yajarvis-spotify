@@ -19,7 +19,7 @@
   "actions": [
     {
       "id": "login",
-      "label": "Войти в Spotify"
+      "label": "Настроить Spotify"
     },
     {
       "id": "status",

@@ -12,7 +12,7 @@ const MAX_ITEMS: u64 = 500;
 const PAGE: u64 = 50;
 /// «Мне нравится» в панели — плейлист с этим ID.
 pub const LIKED_ID: &str = "liked";
-pub const RELOGIN: &str = "Чтобы видеть плейлисты, войдите в Spotify: Настройки → Плагины → Spotify → «Войти в Spotify».";
+pub const RELOGIN: &str = "Чтобы видеть плейлисты, войдите в Spotify: Настройки → Плагины → Spotify → «Настроить Spotify».";
 
 fn text<'a>(v: &'a Value, path: &str) -> &'a str {
     v.pointer(path).and_then(Value::as_str).unwrap_or("")

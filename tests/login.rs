@@ -250,7 +250,7 @@ async fn get_makes_no_outbound_calls() {
     let (addr, _h) = login::serve(login.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
     for _ in 0..5 {
         let r = raw(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8899\r\n\r\n").await;
-        assert!(r.contains("Вход в Spotify</li>") && r.contains("Готово"), "{r}");
+        assert!(r.contains("✓ выполнен") && r.contains("Вход выполнен"), "{r}");
     }
     assert!(log.lock().unwrap().is_empty(), "GET must not call Spotify: {:?}", log.lock().unwrap());
     // Фоновая проверка: одна попытка; неудача кэшируется, страницы по-прежнему без запросов.
@@ -273,7 +273,7 @@ async fn newcomer_goes_from_nothing_to_done_without_copying_addresses() {
     f.login.set_player(login::Player::Missing);
     let csrf = f.login.csrf().to_string();
     let r = raw(f.addr, &get("/", "")).await;
-    assert!(r.contains("Поставьте Soloist") && r.contains("Create app") && r.contains(login::BRIDGE_URI), "{r}");
+    assert!(r.contains("Поставьте плеер") && raw(f.addr, &get("/?step=app", "")).await.contains(login::BRIDGE_URI), "{r}");
     assert!(!r.contains("accounts.spotify.com/authorize"));
 
     // Опечатки в ключах видны сразу, ничего не сохраняется.
@@ -297,10 +297,10 @@ async fn newcomer_goes_from_nothing_to_done_without_copying_addresses() {
 
     // В своём — готово, и кода в адресе уже нет.
     let r = raw(f.addr, &get(&back, &sid)).await;
-    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /\r\n"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=login\r\n"), "{r}");
     f.login.set_player(login::Player::Ready);
     let r = raw(f.addr, &get("/", &sid)).await;
-    assert!(r.contains("Вход выполнен как Аня") && r.contains("<h2>Готово</h2>") && r.contains("Soloist работает"), "{r}");
+    assert!(r.contains("Вход выполнен как Аня") && r.contains("Всё готово") && r.contains("✓ работает"), "{r}");
     assert!(!r.contains("GOODCODE12345") && !r.contains("REFRESH-NEW"));
     assert!(!raw(f.addr, &get("/", &sid)).await.contains("Вход выполнен как"), "сообщение показываем один раз");
     let status = f.login.card_action("status", None).await;

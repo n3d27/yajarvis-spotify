@@ -134,3 +134,45 @@ async fn wrong_key_is_replaced_without_installing_again() {
     assert_eq!(std::fs::metadata(&start).unwrap().permissions().mode() & 0o777, 0o700);
     assert!(!dir.join("ran").exists() && !solo.join("start.sh.new").exists());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn removal_needs_confirmation_and_clears_what_was_ticked() {
+    let (s, dir) = setup("remove", "", None).await;
+    let (solo, data) = (dir.join("solo"), dir.join("data"));
+    std::fs::create_dir_all(&solo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(solo.join("start.sh"), "").unwrap();
+    // Как настоящий: удаляет папку, в которой лежит сам.
+    std::fs::write(solo.join("uninstall.sh"), format!("set -e\nrm -rf {}\necho ok\n", solo.display())).unwrap();
+    spotify_core::keys::save_creds(&data, "ID1", "SEC1").unwrap();
+    let settings = serde_json::from_value(serde_json::json!({"soloist_dir": solo.display().to_string()})).unwrap();
+    let l = Arc::new(Login::new(data.clone(), settings, Default::default(), Box::new(|_| {})).with_setup(s.clone()));
+    let (addr, _h) = login::serve(l.clone(), login::bind("127.0.0.1:0".parse().unwrap()).unwrap()).unwrap();
+    let send = async |req: String| {
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = c.read_to_end(&mut out).await;
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let remove = async |csrf: &str, what: &str| {
+        let body = format!("csrf={csrf}&{what}");
+        let r = send(format!("POST /remove HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}", body.len())).await;
+        (r, send("GET /?step=manage HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()).await)
+    };
+    assert!(remove("чужой", "soloist=1&keys=1&sure=1").await.0.starts_with("HTTP/1.1 403"));
+    assert!(remove(l.csrf(), "soloist=1&keys=1").await.1.contains("Подтвердите удаление"));
+    assert!(remove(l.csrf(), "sure=1").await.1.contains("Отметьте, что удалить"));
+    assert!(solo.exists());
+    assert!(std::fs::read_dir(&data).unwrap().count() > 0, "без подтверждения ничего не тронуто");
+
+    let (r, _) = remove(l.csrf(), "soloist=1&keys=1&sure=1").await;
+    assert!(r.starts_with("HTTP/1.1 303") && r.contains("Location: /?step=manage\r\n"), "{r}");
+    assert_eq!(finish(&s).await, Stage::Removed);
+    assert!(!solo.exists() && std::fs::read_dir(&data).unwrap().count() == 0);
+    // Чужая установка без своего скрипта удаления: не ломаем её и ключи не трогаем.
+    std::fs::create_dir_all(&solo).unwrap();
+    std::fs::write(solo.join("start.sh"), "").unwrap();
+    assert!(remove(l.csrf(), "soloist=1&sure=1").await.1.contains("другим способом"));
+    assert!(solo.join("start.sh").exists());
+}

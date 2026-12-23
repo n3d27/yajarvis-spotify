@@ -900,8 +900,6 @@ pub struct SpotifyPlugin {
     relay: Option<tokio::task::JoinHandle<()>>,
     login: Arc<Login>,
     server: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// До какого времени открыт мастер входа.
-    login_until: Arc<Mutex<Instant>>,
 }
 
 impl SpotifyPlugin {
@@ -934,7 +932,7 @@ impl SpotifyPlugin {
             web::reset_tokens();
         });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change));
-        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None), login_until: Arc::new(Mutex::new(Instant::now())) };
+        let p = SpotifyPlugin { state, relay: relay_task, login, server: Mutex::new(None) };
         p.apply(settings, true);
         p
     }
@@ -974,12 +972,10 @@ impl SpotifyPlugin {
         }
     }
 
-    /// Включает или выключает страницу входа. Занятый порт не мешает плагину работать.
-    /// Открывает мастер входа на час и возвращает его адрес. Повторное нажатие продлевает срок.
+    /// Открывает мастер и возвращает его адрес. Закрывается он сам, через час без обращений.
     fn open_login(&self) -> Option<String> {
-        let until = Instant::now() + login::OPEN_FOR;
+        self.login.touch();
         let mut server = self.server.lock().unwrap();
-        *self.login_until.lock().unwrap() = until;
         if server.as_ref().is_none_or(|h| h.is_finished()) {
             let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, login::PORT));
             let handle = match login::bind(addr).and_then(|l| login::serve(self.login.clone(), l)) {
@@ -989,11 +985,11 @@ impl SpotifyPlugin {
                     return None;
                 }
             };
-            let (stop, until, login, state) = (handle.abort_handle(), self.login_until.clone(), self.login.clone(), self.state.clone());
+            let (stop, login, state) = (handle.abort_handle(), self.login.clone(), self.state.clone());
             tokio::spawn(async move {
                 login.refresh_name().await;
                 // Пока мастер открыт, следим за Soloist: человек ставит его прямо сейчас.
-                while Instant::now() < *until.lock().unwrap() {
+                while !login.idle() {
                     let soloist = state.lock().unwrap().ctx.soloist.clone();
                     login.set_player(match soloist.reach().await {
                         Reach::Up(_) => Player::Ready,
