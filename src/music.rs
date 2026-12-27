@@ -210,10 +210,23 @@ const MUSIC_FILLERS: &[&str] = &["какую", "какую-нибудь", "ни�
 const MINE: &[&str] = &["мой", "моего", "мои", "моих", "свой", "своего"];
 const PLAYLIST_WORDS: &[&str] = &["плейлист", "плейлиста"];
 
+/// «Включи-ка», «поставь-ка»: с дефисом приходит от модели, а `normalize` заменяет дефис пробелом («включи ка»).
+fn verb_base(w: &str) -> &str {
+    w.strip_suffix("-ка").unwrap_or(w)
+}
+
+fn is_verb(w: &str) -> bool {
+    w == "ка" || VERBS.contains(&verb_base(w))
+}
+
+fn is_play_verb(w: &str) -> bool {
+    PLAY_VERBS.contains(&verb_base(w))
+}
+
 /// «Плейлист рок», «мой плейлист рок» — что после слова «плейлист». «Мой плейлист» — пустая строка.
 pub fn playlist_name(query: &str) -> Option<String> {
     let q = plain(query);
-    let mut words = q.split_whitespace().skip_while(|w| VERBS.contains(w)).skip_while(|w| MINE.contains(w));
+    let mut words = q.split_whitespace().skip_while(|w| is_verb(w)).skip_while(|w| MINE.contains(w));
     PLAYLIST_WORDS.contains(&words.next()?).then(|| words.collect::<Vec<_>>().join(" "))
 }
 
@@ -252,9 +265,9 @@ pub fn want_of(query: &str) -> Want {
     if words.iter().any(key) && words.iter().all(|w| key(w) || LIKED_WORDS.contains(w)) {
         return if shuffle { Want::LikedShuffle } else { Want::Liked };
     }
-    let asked: Vec<&str> = words.iter().copied().skip_while(|w| VERBS.contains(w)).collect();
+    let asked: Vec<&str> = words.iter().copied().skip_while(|w| is_verb(w)).collect();
     if asked.iter().any(|w| MUSIC_WORDS.contains(w))
-        && asked.iter().all(|w| MUSIC_WORDS.contains(w) || MUSIC_FILLERS.contains(w) || VERBS.contains(w))
+        && asked.iter().all(|w| MUSIC_WORDS.contains(w) || MUSIC_FILLERS.contains(w) || is_verb(w))
     {
         return if shuffle { Want::LikedShuffle } else { Want::Music };
     }
@@ -316,12 +329,12 @@ pub fn phrase(text: &str) -> Option<Phrase> {
     let at = words.windows(2).position(|w| PREPS.contains(&w[0]) && NAMES.contains(&w[1]))?;
     words.drain(at..at + 2);
     // «сделай громкость шесть и включи …»: просьба — после последнего глагола запуска.
-    if let Some(i) = words.iter().rposition(|w| PLAY_VERBS.contains(w)) {
+    if let Some(i) = words.iter().rposition(|w| is_play_verb(w)) {
         words.drain(..=i);
     } else if words.iter().any(|w| REPROACH.contains(w)) {
         return None;
     }
-    while words.first().is_some_and(|w| VERBS.contains(w)) {
+    while words.first().is_some_and(|w| is_verb(w)) {
         words.remove(0);
     }
     let rest = words.join(" ");
@@ -500,7 +513,18 @@ mod tests {
 
     #[test]
     fn want_of_understands_just_music() {
-        for q in ["музыка", "Музыку", "включи музыку", "какую-нибудь музыку", "просто музыку", "поставь мне какую нибудь музыку", "что-нибудь"] {
+        for q in [
+            "музыка",
+            "Музыку",
+            "включи музыку",
+            "включи-ка музыку",
+            "включи ка музыку",
+            "поставь-ка мне какую-нибудь музыку",
+            "какую-нибудь музыку",
+            "просто музыку",
+            "поставь мне какую нибудь музыку",
+            "что-нибудь",
+        ] {
             assert_eq!(want_of(q), Want::Music, "{q}");
         }
         assert_eq!(want_of("музыку вперемешку"), Want::LikedShuffle);
@@ -512,6 +536,7 @@ mod tests {
         assert_eq!(playlist_name("плейлист рок").as_deref(), Some("рок"));
         assert_eq!(playlist_name("Мой плейлист рок").as_deref(), Some("рок"));
         assert_eq!(playlist_name("включи мой плейлист").as_deref(), Some(""));
+        assert_eq!(playlist_name("включи-ка мой плейлист").as_deref(), Some(""));
         assert_eq!(playlist_name("Плейлист").as_deref(), Some(""));
         assert_eq!(playlist_name("рок"), None);
         assert_eq!(playlist_name("мой рок"), None);
@@ -523,6 +548,9 @@ mod tests {
         assert_eq!(phrase("жалюзи включи мой плейлист в спотифай"), None);
         assert_eq!(phrase("включи мой плейлист рок в спотифай"), play(Want::Find(Kind::Playlist), "рок"));
         assert_eq!(phrase("включи музыку в спотифай"), play(Want::Music, ""));
+        assert_eq!(phrase("включи-ка музыку в спотифай"), play(Want::Music, ""));
+        assert_eq!(phrase("включи ка музыку в спотифай"), play(Want::Music, ""));
+        assert_eq!(phrase("включи ка кино в спотифай"), play(Want::Find(Kind::Any), "кино"));
     }
 
     #[test]
