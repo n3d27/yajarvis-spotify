@@ -21,8 +21,23 @@ pub struct Pick {
 }
 
 const STOP_WORDS: &[&str] = &[
-    "песню", "песня", "трек", "альбом", "группы", "группу", "исполнителя", "плейлист", "подкаст", "выпуск", "эпизод", "the",
+    "песню", "песня", "трек", "альбом", "группа", "группы", "группе", "группу", "группой", "исполнитель", "исполнителя",
+    "плейлист", "подкаст", "выпуск", "эпизод", "the",
 ];
+/// «Песни группы Алиса»: в поиске лишние, а в названии своего плейлиста («Мои треки») важны.
+const SONG_WORDS: &[&str] = &["песни", "песен", "треки", "треков", "музыка", "музыку"];
+/// После этих слов называют исполнителя.
+const ARTIST_WORDS: &[&str] = &[
+    "группа", "группы", "группу", "исполнитель", "исполнителя", "певец", "певца", "певица", "певицу", "певицы", "артист", "артиста",
+];
+
+/// «Группа Алиса», «песни группы Алиса» → «алиса».
+pub fn artist_name(query: &str) -> Option<String> {
+    let q = norm(query);
+    let mut words = q.split(' ').skip_while(|w| SONG_WORDS.contains(w));
+    let named = ARTIST_WORDS.contains(&words.next()?);
+    Some(words.collect::<Vec<_>>().join(" ")).filter(|name| named && !name.is_empty())
+}
 
 fn norm(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -76,7 +91,7 @@ fn score(words: &[String], hay: &str) -> f32 {
 }
 
 /// Слова, по которым плейлист узнают на слух: без «мой» и «плейлист», кириллица и латиница равны.
-fn own_words(text: &str) -> Vec<String> {
+pub fn own_words(text: &str) -> Vec<String> {
     let mine = ["мой", "мои", "моего", "моем", "моих", "свой", "мою", "моя", "мое"];
     query_words(text).iter().filter(|w| !mine.contains(&w.as_str())).map(|w| translit(w)).collect()
 }
@@ -163,7 +178,10 @@ fn candidates(kind: Kind, search: &Value) -> Vec<Cand> {
 
 /// Сверка: берём первый результат Spotify, в котором узнаётся запрос (≥ 0.6 слов).
 pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
-    let words = query_words(query);
+    let mut words = query_words(query);
+    if words.iter().any(|w| !SONG_WORDS.contains(&w.as_str())) {
+        words.retain(|w| !SONG_WORDS.contains(&w.as_str()));
+    }
     if words.is_empty() {
         return None;
     }
@@ -181,9 +199,12 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
             return Some(Pick { uri: c.uri.clone(), label: c.label.clone() });
         }
     }
+    // «Группа крови» — вся просьба в названии: такой результат важнее, чем совпавший без «группы».
+    let said: Vec<String> = norm(query).split(' ').map(str::to_string).collect();
     cands
         .iter()
-        .find(|c| score(&words, &c.hay) >= ACCEPT_SCORE)
+        .find(|c| score(&said, &c.hay) == 1.0)
+        .or_else(|| cands.iter().find(|c| score(&words, &c.hay) >= ACCEPT_SCORE))
         .map(|c| Pick { uri: c.uri.clone(), label: c.label.clone() })
 }
 
@@ -216,6 +237,33 @@ mod tests {
         assert_eq!(heard("рок для бега"), None, "чужое название ищем во всём Spotify");
         assert_eq!(heard("мой плейлист"), None);
         assert_eq!(heard(""), None);
+    }
+
+    fn found(names: &[(&str, &str)]) -> Value {
+        let items: Vec<Value> = names.iter().map(|(name, artist)| {
+            serde_json::json!({"uri": format!("spotify:track:{name}"), "name": name, "artists": [{"name": artist}]})
+        }).collect();
+        serde_json::json!({"tracks": {"items": items}, "artists": {"items": [{"uri": "spotify:artist:a", "name": "Alisa"}]}})
+    }
+
+    #[test]
+    fn word_band_is_not_part_of_the_name() {
+        let v = found(&[("Небо славян", "Alisa")]);
+        for q in ["группа Алиса", "группу Алиса", "группы Алиса", "песни группы Алиса", "исполнитель Алиса"] {
+            assert_eq!(pick(q, Kind::Any, &v).unwrap().uri, "spotify:artist:a", "{q}");
+        }
+        assert_eq!(artist_name("песни группы Алиса").as_deref(), Some("алиса"));
+        assert_eq!(artist_name("Певица Земфира").as_deref(), Some("земфира"));
+        assert_eq!(artist_name("группа"), None);
+        assert_eq!(artist_name("песни кино"), None);
+        assert_eq!(artist_name("кино"), None);
+    }
+
+    #[test]
+    fn whole_title_wins_over_a_part_of_it() {
+        let v = found(&[("Крови", "Другие"), ("Группа крови", "Кино")]);
+        assert_eq!(pick("группа крови", Kind::Any, &v).unwrap().uri, "spotify:track:Группа крови");
+        assert_eq!(own("мои треки", &[serde_json::json!({"Title": "Мои треки Shazam"})]).map(|p| s(p, "/Title")), Some("Мои треки Shazam"));
     }
 
     #[test] fn pick_artist_for_band_name() { let v = fixture("search_kino.json"); assert!(pick("кино", Kind::Any, &v).unwrap().uri.starts_with("spotify:artist:")); }

@@ -53,6 +53,10 @@ const REMIND_EVERY: Duration = Duration::from_secs(2);
 const STOP_GRACE: Duration = Duration::from_secs(3);
 /// Дольше этого не держим голос Джарвиса: ядро ждёт паузу 1,4 с, а без подтверждения потом не вернёт музыку.
 const RELEASE_WAIT: Duration = Duration::from_secs(1);
+/// Ядро отдаёт одну и ту же фразу и плагину, и модели: просьбы ближе этого друг к другу — одна просьба.
+const SAME_REQUEST: Duration = Duration::from_secs(5);
+const NO_LIKES: &str = "В любимых треках Spotify пока пусто.";
+const WHICH_PLAYLIST: &str = "Какой плейлист включить в Spotify? Назовите его.";
 /// Запуск считается завершённым, когда Soloist заиграл его, но не дольше этого.
 const STARTING_FOR: Duration = Duration::from_secs(8);
 /// Сколько ждать запуска, который Soloist принял, но не подтвердил.
@@ -61,6 +65,8 @@ const LATE_STARTING_FOR: Duration = Duration::from_secs(120);
 const TOOL_BUDGET: Duration = Duration::from_secs(12);
 /// Дольше свои плейлисты перед запуском не ждём: ищем во всём Spotify.
 const OWN_BUDGET: Duration = Duration::from_secs(6);
+/// Столько ждём их, когда искать больше негде: «мой плейлист», «включи музыку».
+const ONLY_OWN_BUDGET: Duration = Duration::from_secs(15);
 const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
 /// Застрявший повтор перезапускаем не чаще: Soloist нужно время на перемотку.
@@ -127,6 +133,7 @@ impl Ctx {
             Want::Find(_) => !self.keys.can_search(),
             Want::Liked | Want::LikedShuffle => self.keys.liked_uri.is_empty() && !self.keys.has_user(),
             Want::Wave => !self.keys.has_user(),
+            Want::Music => [Want::Wave, Want::Liked, Want::Find(Kind::Any)].into_iter().all(|w| self.missing_keys(w)),
         }
     }
 }
@@ -153,6 +160,12 @@ struct Flags {
     at_end: Option<Instant>,
     /// Когда перезапускали застрявший повтор.
     restarted: Option<Instant>,
+    /// Номер последней просьбы, которая решает, что играть. Поиск по фразе, пока он шёл, могла обогнать другая.
+    asked: u64,
+    /// Когда ядро последний раз просило что-то включить.
+    core_asked: Option<Instant>,
+    /// Что и когда плагин включил сам, по фразе.
+    by_phrase: Option<(String, Instant)>,
 }
 
 /// Пауза в работе: с её отправки до опроса после неё. Всё это время музыка для ядра на паузе.
@@ -264,26 +277,78 @@ impl Shared {
         let (uri, label, shuffle) = match want {
             Want::Find(kind) => match web::search(&c.keys, query, kind).await {
                 Ok(Some(p)) => (p.uri, p.label, None),
-                Ok(None) => return Err(format!("В Spotify не нашёл «{query}».")),
+                Ok(None) => match self.named_artist(kind, query).await {
+                    Some(p) => (p.uri, p.label, None),
+                    None => return Err(format!("В Spotify не нашёл «{query}».")),
+                },
                 Err(e) => return Err(fail(&e)),
             },
-            Want::Liked | Want::LikedShuffle => match web::liked_uri(&c.keys, &c.store).await {
-                Ok(u) => (u, "Любимое".to_string(), Some(want == Want::LikedShuffle)),
-                Err(e) => return Err(fail(&e)),
-            },
+            Want::Liked | Want::LikedShuffle => {
+                // Пустое «Любимое» Soloist принимает, но играть ему нечего: человек услышал бы тишину.
+                let empty = async { c.keys.liked_uri.is_empty() && web::liked_total(&c.keys, &c.store).await == Ok(0) };
+                match tokio::join!(web::liked_uri(&c.keys, &c.store), empty) {
+                    (_, true) => return Err(NO_LIKES.into()),
+                    (Ok(u), _) => (u, "Любимое".to_string(), Some(want == Want::LikedShuffle)),
+                    (Err(e), _) => return Err(fail(&e)),
+                }
+            }
             Want::Wave => match web::wave_uri(&c.keys, &c.store).await {
                 Ok(u) => (u, "Рекомендации".to_string(), None),
                 Err(e) => return Err(fail(&e)),
             },
+            Want::Music => return self.any_music().await,
         };
         Ok(Plan::new(uri, label, shuffle))
     }
 
+    /// Просто музыка: рекомендации по любимым трекам, без них — самый большой плейлист хозяина вперемешку.
+    /// Без входа в аккаунт — любимое из настроек, а нет и его — что найдётся.
+    async fn any_music(&self) -> Result<Plan, String> {
+        let c = &self.ctx;
+        let mut last = NO_KEYS.to_string();
+        for (want, query) in [(Want::Wave, ""), (Want::LikedShuffle, ""), (Want::Find(Kind::Any), "музыка")] {
+            if !c.missing_keys(want) {
+                match Box::pin(self.plan(want, query)).await {
+                    Ok(plan) => return Ok(plan),
+                    Err(e) => last = e,
+                }
+            }
+            if want == Want::Wave && let Some((uri, title)) = self.biggest_playlist().await {
+                return Ok(Plan::new(uri, title, Some(true)));
+            }
+        }
+        Err(last)
+    }
+
+    async fn biggest_playlist(&self) -> Option<(String, String)> {
+        let library = self.library_within(ONLY_OWN_BUDGET).await?;
+        let size = |p: &&Value| p["Count"].as_str().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+        let p = library["playlists"].as_array()?.iter().filter(|p| size(p) > 0).max_by_key(size)?;
+        Some((p["ID"].as_str()?.to_string(), p["Title"].as_str()?.to_string()))
+    }
+
+    /// «Группа Алиса» в общем поиске не нашлась: ищем среди исполнителей, без слова «группа».
+    async fn named_artist(&self, kind: Kind, query: &str) -> Option<crate::pick::Pick> {
+        let name = crate::pick::artist_name(query).filter(|_| kind == Kind::Any)?;
+        web::search(&self.ctx.keys, &name, Kind::Artist).await.ok()?
+    }
+
     /// Плейлист из медиатеки хозяина: он важнее чужого с тем же названием.
     async fn own_playlist(&self, query: &str) -> Option<(String, String)> {
-        let library = tokio::time::timeout(OWN_BUDGET, self.library(false)).await.ok()?.ok()?;
+        let wait = if crate::pick::own_words(query).is_empty() { ONLY_OWN_BUDGET } else { OWN_BUDGET };
+        let library = self.library_within(wait).await?;
         let found = crate::pick::own(query, library["playlists"].as_array()?)?;
         Some((found["ID"].as_str()?.to_string(), found["Title"].as_str()?.to_string()))
+    }
+
+    /// Медиатека не дольше срока. Не успели — берём прежнюю, а запрос доходит до конца и пригодится потом.
+    async fn library_within(&self, wait: Duration) -> Option<Value> {
+        let me = self.clone();
+        let asked = tokio::spawn(async move { me.library(false).await });
+        match tokio::time::timeout(wait, asked).await {
+            Ok(Ok(Ok(v))) => Some(v),
+            _ => self.shelf.lock().unwrap().library.as_ref().map(|(_, v)| v.clone()),
+        }
     }
 
     async fn start(&self, plan: Plan) -> Result<Plan, String> {
@@ -322,7 +387,40 @@ impl Shared {
 
     async fn play(&self, want: Want, query: &str) -> Result<Plan, String> {
         let plan = self.plan(want, query).await?;
+        self.start_once(plan).await
+    }
+
+    /// Запуск по просьбе ядра. То же самое только что включила фраза — не начинаем заново.
+    async fn start_once(&self, plan: Plan) -> Result<Plan, String> {
+        {
+            let f = self.flags.lock().unwrap();
+            let same = f.by_phrase.as_ref().is_some_and(|(uri, at)| *uri == plan.uri && at.elapsed() < SAME_REQUEST);
+            if same && plan.shuffle != Some(true) && !f.paused && f.stopped.is_none() {
+                return Ok(plan);
+            }
+        }
         self.start(plan).await
+    }
+
+    /// Запуск по фразе. Пока искали, попросили другое или остановили музыку — уже не нужно.
+    async fn play_by_phrase(&self, want: Want, query: &str, asked: u64) -> Result<(), String> {
+        let plan = self.plan(want, query).await;
+        {
+            let mut f = self.flags.lock().unwrap();
+            if f.asked != asked {
+                eprintln!("spotify-плагин: фразу опередила другая просьба, не включаю");
+                return Ok(());
+            }
+            match &plan {
+                Ok(p) => f.by_phrase = Some((p.uri.clone(), Instant::now())),
+                Err(_) => f.starting = None,
+            }
+        }
+        let started = self.start(plan?).await.map(|_| ());
+        if started.is_err() {
+            self.flags.lock().unwrap().by_phrase = None;
+        }
+        started
     }
 
     /// Опросить Soloist и запомнить ответ. Параллельно идёт не больше одного опроса.
@@ -588,7 +686,16 @@ impl Shared {
             Req::Play { .. } | Req::PlayId { .. } | Req::PlayLiked { .. } | Req::PlayPlaylist { .. } | Req::Related | Req::Enqueue { .. } => PLAY_BUDGET,
             _ => TRANSPORT_BUDGET,
         };
+        let plays = matches!(req, Req::Play { .. } | Req::PlayId { .. } | Req::PlayLiked { .. } | Req::PlayPlaylist { .. });
+        if plays || matches!(req, Req::Stop) {
+            let mut f = self.flags.lock().unwrap();
+            f.asked += 1;
+            f.core_asked = plays.then(Instant::now);
+        }
         let out = tokio::time::timeout(budget, self.op(req)).await.unwrap_or_else(|_| Err(fail("слишком долго")));
+        if plays && out.is_err() {
+            self.flags.lock().unwrap().core_asked = None;
+        }
         match out {
             Ok(Done::Raw(v)) => v,
             Ok(Done::Value(value)) => json!({"value": value, "state": self.remote()}),
@@ -635,6 +742,15 @@ impl Shared {
                 let title = self.shelf.lock().unwrap().title(&query).unwrap_or_default();
                 self.start(Plan::new(query, title, None)).await.map(Plan::track)
             }
+            Req::Play { query } if music::playlist_name(&query).is_some() => {
+                let name = music::playlist_name(&query).unwrap_or_default();
+                // Плейлист может так и называться — «Мой плейлист».
+                match self.own_playlist(&query).await {
+                    Some((uri, title)) => self.start_once(Plan::new(uri, title, None)).await.map(Plan::track),
+                    None if name.is_empty() => Err(WHICH_PLAYLIST.into()),
+                    None => self.play(Want::Find(Kind::Playlist), &name).await.map(Plan::track),
+                }
+            }
             Req::Play { query } => {
                 let want = music::want_of(&query);
                 let query = if matches!(want, Want::Find(_)) { query } else { String::new() };
@@ -659,7 +775,7 @@ impl Shared {
                     self.plan(Want::Find(Kind::Playlist), &query).await.map(|p| p.with_shuffle(shuffle))
                 };
                 match plan {
-                    Ok(p) => self.start(p).await.map(Plan::track),
+                    Ok(p) => self.start_once(p).await.map(Plan::track),
                     Err(e) => Err(e),
                 }
             }
@@ -803,6 +919,10 @@ impl Shared {
                 Some(json!({"handled": true, "answer": answer}))
             }
             Phrase::Play { want, query } => {
+                // Модель слышит ту же фразу и уже включила музыку сама: второй раз не нужно.
+                if self.flags.lock().unwrap().core_asked.is_some_and(|at| at.elapsed() < SAME_REQUEST) {
+                    return None;
+                }
                 if self.ctx.missing_keys(want) {
                     return Some(json!({"handled": true, "answer": NO_KEYS}));
                 }
@@ -815,18 +935,20 @@ impl Shared {
                     Want::Liked => ("Включаю любимое в Spotify.".to_string(), "Любимое".to_string()),
                     Want::LikedShuffle => ("Включаю любимое вперемешку в Spotify.".into(), "Любимое".into()),
                     Want::Wave => ("Включаю рекомендации в Spotify.".into(), "Рекомендации".into()),
+                    Want::Music => ("Включаю музыку в Spotify.".into(), "Музыка".into()),
                     Want::Find(_) => (format!("Ищу «{query}» в Spotify."), query.clone()),
                 };
-                {
+                let asked = {
                     let mut f = self.flags.lock().unwrap();
                     f.stopped = None;
                     f.starting = Some(Starting { label, uri: String::new(), at: Instant::now(), patience: STARTING_FOR });
-                }
+                    f.asked += 1;
+                    f.asked
+                };
                 let state = music::remote(None, &self.view(None));
                 let me = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = me.play(want, &query).await {
-                        me.flags.lock().unwrap().starting = None;
+                    if let Err(e) = me.play_by_phrase(want, &query, asked).await {
                         eprintln!("spotify-плагин: запуск не удался: {e}");
                     }
                 });

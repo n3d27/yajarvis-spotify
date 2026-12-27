@@ -747,7 +747,7 @@ fn settings_json_is_valid_manifest() {
     assert_eq!(m["settings"], json!([]));
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
-    assert_eq!(m["version"], "0.4.3");
+    assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
     let d = m["description"].as_str().unwrap();
     assert!(!d.contains("8899"), "{d}");
     assert!(d.chars().count() < 260, "описание длинное: {}", d.chars().count());
@@ -929,4 +929,262 @@ async fn sound_through_the_core_is_ducked_instead_of_paused() {
     p.finish().await;
     let _ = std::fs::remove_file(capture.with_extension("sh.pcm"));
     let _ = std::fs::remove_file(capture);
+}
+
+/// Spotify Web API понарошку: поиск отвечает не сразу, как настоящий.
+mod fake_spotify {
+    use super::*;
+    use jarvis_plugin_sdk::Value;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    pub const STATION: &str = "spotify:station:track:liked1";
+    pub const MINE: &str = "spotify:playlist:mine";
+    pub const ROAD: &str = "spotify:playlist:road";
+
+    fn track(id: &str, name: &str, artist: &str) -> Value {
+        json!({"uri": format!("spotify:track:{id}"), "name": name, "artists": [{"name": artist}]})
+    }
+
+    /// Что не так с этим Spotify.
+    #[derive(Clone, Copy, Default)]
+    pub struct Trouble {
+        pub no_likes: bool,
+        /// Список плейлистов приходит через столько.
+        pub slow_lists: Duration,
+    }
+
+    fn answer(path: &str, trouble: Trouble) -> Value {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let said = |word: &str| {
+            let enc: String = word.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            query.contains(&enc)
+        };
+        match path {
+            "/api/token" => json!({"access_token": "token", "expires_in": 3600}),
+            "/v1/me" => json!({"id": "me"}),
+            "/v1/me/tracks" if trouble.no_likes => json!({"total": 0, "items": []}),
+            "/v1/me/tracks" => json!({"total": 1, "items": [{"track": {"id": "liked1", "uri": "spotify:track:liked1", "name": "Лайк"}}]}),
+            "/v1/me/playlists" => {
+                std::thread::sleep(trouble.slow_lists);
+                json!({"total": 2, "items": [
+                    {"uri": MINE, "name": "Мой плейлист", "tracks": {"total": 3}},
+                    {"uri": ROAD, "name": "В дорогу", "tracks": {"total": 5}}]})
+            }
+            "/v1/me/albums" => json!({"total": 0, "items": []}),
+            "/v1/search" => {
+                std::thread::sleep(Duration::from_millis(500));
+                if query.contains("type=artist&") {
+                    return json!({"artists": {"items": [{"uri": "spotify:artist:alisa", "name": "Алиса"}]}});
+                }
+                let found = if said("плейлист") {
+                    vec![track("namesake", "Мой плейлист", "Ангел")]
+                } else if said("узык") {
+                    vec![track("mirage", "Музыка нас связала", "Мираж")]
+                } else if said("лиса") {
+                    vec![track("sky", "Небо", "Другие")]
+                } else {
+                    vec![track("blood", "Группа крови", "Кино")]
+                };
+                json!({"tracks": {"items": found}})
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// Адрес сервера. Потоки живут до конца теста.
+    fn start(trouble: Trouble) -> String {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in server.incoming().map_while(Result::ok) {
+                std::thread::spawn(move || {
+                    let mut input = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    input.read_line(&mut first).unwrap();
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if input.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = n.trim().parse().unwrap();
+                        }
+                    }
+                    let _ = input.take(length).read_to_end(&mut Vec::new());
+                    let body = answer(first.split(' ').nth(1).unwrap_or("/"), trouble).to_string();
+                    let mut stream = stream;
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        url
+    }
+
+    /// Плагин с ключами приложения; `user` — ещё и со входом в аккаунт.
+    pub async fn plug(tag: &str, user: bool) -> harness::Plug {
+        plug_with(tag, user, Trouble::default()).await
+    }
+
+    pub async fn plug_with(tag: &str, user: bool, trouble: Trouble) -> harness::Plug {
+        let mut keys = json!({"liked_uri": "", "client_id": "id", "client_secret": "secret"});
+        if user {
+            keys["refresh_token"] = json!("refresh");
+        }
+        harness::start_env(tag, None, keys, &[("JARVIS_SPOTIFY_API", start(trouble))]).await
+    }
+}
+
+use fake_spotify::{MINE, ROAD, STATION, Trouble};
+
+/// Что плагин включал в Soloist, по порядку.
+fn plays(p: &harness::Plug) -> Vec<String> {
+    p.log().iter().filter_map(|l| l.strip_prefix("play ").or_else(|| l.strip_prefix("ctl play "))).map(String::from).collect()
+}
+
+/// Ядро отдаёт фразу с лишним словом в начале и плагину, и модели. Модель успела первой: поиск
+/// плагина не должен перебить музыку через секунду. Так было 27.12: сначала плейлист, потом песня.
+#[tokio::test(flavor = "current_thread")]
+async fn phrase_gives_way_to_the_model() {
+    let mut p = fake_spotify::plug("twice", true).await;
+    let r = p.call("command", json!("адрес включи кино в спотифай")).await;
+    assert_eq!(r["handled"], true, "{r}");
+    let r = p.music("play_playlist", json!({"query": "Мой плейлист", "shuffle": false})).await;
+    assert!(r.get("error").is_none(), "{r}");
+    ms(1200).await;
+    assert_eq!(plays(&p), [MINE]);
+    p.finish().await;
+}
+
+/// То же, но фраза дошла до плагина, когда модель уже включила музыку.
+#[tokio::test(flavor = "current_thread")]
+async fn late_phrase_is_not_a_second_request() {
+    let mut p = fake_spotify::plug("late", true).await;
+    p.music("play_playlist", json!({"query": "Мой плейлист", "shuffle": false})).await;
+    assert_eq!(p.call("command", json!("адрес включи кино в спотифай")).await, json!(null));
+    ms(1200).await;
+    assert_eq!(plays(&p), [MINE]);
+    p.finish().await;
+}
+
+/// Плагин по фразе уже включил тот же плейлист: просьба модели не начинает его заново.
+#[tokio::test(flavor = "current_thread")]
+async fn model_does_not_restart_what_the_phrase_started() {
+    let mut p = fake_spotify::plug("same", true).await;
+    let r = p.call("command", json!("адрес включи плейлист дорога в спотифай")).await;
+    assert_eq!(r["handled"], true, "{r}");
+    let t = std::time::Instant::now();
+    while plays(&p).is_empty() && t.elapsed().as_secs() < 5 {
+        ms(50).await;
+    }
+    let r = p.music("play_playlist", json!({"query": "дорога", "shuffle": false})).await;
+    assert_eq!(r["value"]["ID"], ROAD, "{r}");
+    ms(300).await;
+    assert_eq!(plays(&p), [ROAD]);
+    // Остановили и попросили снова — это уже новая просьба.
+    p.music("stop", json!(null)).await;
+    p.music("play_playlist", json!({"query": "дорога", "shuffle": false})).await;
+    assert_eq!(plays(&p), [ROAD, ROAD]);
+    p.finish().await;
+}
+
+/// «Стоп», пока плагин ищет по фразе: музыка потом не включается сама.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_cancels_the_search() {
+    let mut p = fake_spotify::plug("cancel", true).await;
+    p.call("command", json!("адрес включи кино в спотифай")).await;
+    p.music("stop", json!(null)).await;
+    ms(1200).await;
+    assert!(plays(&p).is_empty(), "{:?}", p.log());
+    p.finish().await;
+}
+
+/// Одна фраза без модели по-прежнему включает музыку.
+#[tokio::test(flavor = "current_thread")]
+async fn phrase_alone_still_plays() {
+    let mut p = fake_spotify::plug("alone", true).await;
+    p.call("command", json!("адрес включи кино в спотифай")).await;
+    let t = std::time::Instant::now();
+    while plays(&p).is_empty() && t.elapsed().as_secs() < 5 {
+        ms(50).await;
+    }
+    assert_eq!(plays(&p), ["spotify:track:blood"]);
+    p.finish().await;
+}
+
+/// «Мой плейлист» — это плейлист, а не песня с таким названием. Какой именно, знает модель.
+#[tokio::test(flavor = "current_thread")]
+async fn my_playlist_is_not_a_song() {
+    let mut p = fake_spotify::plug("mine", true).await;
+    assert_eq!(p.call("command", json!("жалюзи включи мой плейлист в спотифай")).await, json!(null));
+    let r = p.music("play", json!({"query": "мой плейлист"})).await;
+    assert_eq!(r["value"]["ID"], MINE, "{r}");
+    let r = p.music("play", json!({"query": "мой плейлист дорога"})).await;
+    assert_eq!(r["value"]["ID"], ROAD, "{r}");
+    let r = p.music("play", json!({"query": "плейлист"})).await;
+    assert_eq!(r["error"], "Какой плейлист включить в Spotify? Назовите его.", "{r}");
+    assert_eq!(plays(&p), [MINE, ROAD]);
+    p.finish().await;
+}
+
+/// Spotify долго отдаёт список плейлистов: ждём его, а не переспрашиваем, какой плейлист включить.
+/// Пока ждали, список не потерялся: следующая просьба отвечает сразу.
+#[tokio::test(flavor = "current_thread")]
+async fn slow_playlists_are_waited_for() {
+    let mut p = fake_spotify::plug_with("slowlists", true, Trouble { slow_lists: Duration::from_millis(7000), ..Default::default() }).await;
+    let r = p.music("play", json!({"query": "мой плейлист"})).await;
+    assert_eq!(r["value"]["ID"], MINE, "{r}");
+    let t = std::time::Instant::now();
+    let r = p.music("play_playlist", json!({"query": "дорога", "shuffle": false})).await;
+    assert_eq!(r["value"]["ID"], ROAD, "{r}");
+    assert!(t.elapsed().as_millis() < 1500);
+    p.finish().await;
+}
+
+/// «Включи музыку» — рекомендации, а не песня со словом «музыка».
+#[tokio::test(flavor = "current_thread")]
+async fn plain_music_plays_recommendations() {
+    let mut p = fake_spotify::plug("plain", true).await;
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert_eq!(r["value"]["ID"], STATION, "{r}");
+    p.finish().await;
+}
+
+/// Любимых треков нет, рекомендовать не по чему: включаем самый большой плейлист хозяина вперемешку,
+/// а не пустое «Любимое». Так было 27.12: «Включил: Любимое» — и тишина.
+#[tokio::test(flavor = "current_thread")]
+async fn plain_music_without_likes_plays_own_playlist() {
+    let mut p = fake_spotify::plug_with("nolikes", true, Trouble { no_likes: true, ..Default::default() }).await;
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert_eq!((&r["value"]["ID"], &r["value"]["Title"]), (&json!(ROAD), &json!("В дорогу")), "{r}");
+    assert_eq!(p.log(), ["shuffle on", format!("play {ROAD}").as_str()]);
+    let r = p.music("play_liked", json!({"shuffle": false})).await;
+    assert_eq!(r["error"], "В любимых треках Spotify пока пусто.", "{r}");
+    assert_eq!(plays(&p), [ROAD]);
+    p.finish().await;
+}
+
+/// Без входа в аккаунт рекомендаций нет: включаем любимое из настроек, а без него ищем, как раньше.
+#[tokio::test(flavor = "current_thread")]
+async fn plain_music_without_login_still_plays() {
+    let mut p = harness::start("plainliked", None).await;
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert_eq!(r["value"]["ID"], LIKED, "{r}");
+    assert_eq!(p.log(), ["shuffle on", format!("play {LIKED}").as_str()]);
+    p.finish().await;
+    let mut p = fake_spotify::plug("plainfind", false).await;
+    let r = p.music("play", json!({"query": "музыка"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:mirage", "{r}");
+    p.finish().await;
+}
+
+/// «Группа Алиса» — исполнитель, даже если в общем поиске он не нашёлся.
+#[tokio::test(flavor = "current_thread")]
+async fn band_is_found_by_the_word_band() {
+    let mut p = fake_spotify::plug("band", true).await;
+    let r = p.music("play", json!({"query": "группа Алиса"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:artist:alisa", "{r}");
+    let r = p.music("play", json!({"query": "группа крови"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:blood", "{r}");
+    p.finish().await;
 }

@@ -21,6 +21,11 @@ pub struct Base {
 
 impl Default for Base {
     fn default() -> Self {
+        // Тесты протокола запускают плагин отдельным процессом и подставляют свой Spotify.
+        #[cfg(debug_assertions)]
+        if let Ok(url) = std::env::var("JARVIS_SPOTIFY_API") {
+            return Base { accounts: url.clone(), api: url };
+        }
         Base { accounts: ACCOUNTS.into(), api: API.into() }
     }
 }
@@ -360,6 +365,13 @@ pub async fn liked_uri(keys: &Keys, store_path: &Path) -> Result<String, String>
     }
     let v: Value = serde_json::from_str(&r.body).map_err(|_| "spotify me: ответ не разобрать".to_string())?;
     parse_me(&v).ok_or_else(|| "spotify me: нет id".to_string())
+}
+
+/// Сколько у хозяина любимых треков.
+pub async fn liked_total(keys: &Keys, store_path: &Path) -> Result<u64, String> {
+    let base = Base::default();
+    let v = user_get(keys, &base, store_path, tracks_url(&base.api, 1, 0)).await.map_err(|(_, e)| e)?;
+    Ok(parse_total(&v))
 }
 
 fn random_u64() -> u64 {

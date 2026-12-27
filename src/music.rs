@@ -15,6 +15,8 @@ pub enum Want {
     Liked,
     LikedShuffle,
     Wave,
+    /// Просто музыка, без названия.
+    Music,
 }
 
 /// Запрос ядра к музыкальному провайдеру.
@@ -202,6 +204,19 @@ const PLAY_VERBS: &[&str] = &["включи", "включай", "поставь"
 /// «Я просил на спотифае» — упрёк, а не название. Без глагола запуска оставляем его модели.
 const REPROACH: &[&str] = &["просил", "просила", "говорил", "говорила", "сказал", "сказала", "хотел", "хотела", "почему"];
 
+/// Слова, из которых бывает просьба «включи какую-нибудь музыку» (как `plain_music_query` ядра).
+const MUSIC_WORDS: &[&str] = &["музыка", "музыку", "музыки", "музычку", "что-нибудь", "чего-нибудь"];
+const MUSIC_FILLERS: &[&str] = &["какую", "какую-нибудь", "нибудь", "любую", "просто", "уже", "нам"];
+const MINE: &[&str] = &["мой", "моего", "мои", "моих", "свой", "своего"];
+const PLAYLIST_WORDS: &[&str] = &["плейлист", "плейлиста"];
+
+/// «Плейлист рок», «мой плейлист рок» — что после слова «плейлист». «Мой плейлист» — пустая строка.
+pub fn playlist_name(query: &str) -> Option<String> {
+    let q = plain(query);
+    let mut words = q.split_whitespace().skip_while(|w| VERBS.contains(w)).skip_while(|w| MINE.contains(w));
+    PLAYLIST_WORDS.contains(&words.next()?).then(|| words.collect::<Vec<_>>().join(" "))
+}
+
 /// Фраза без слов о перемешивании.
 fn strip_shuffle(text: &str) -> String {
     let mut t = format!(" {text} ");
@@ -236,6 +251,12 @@ pub fn want_of(query: &str) -> Want {
     let key = |w: &&str| LIKED_KEYS.iter().any(|k| w.starts_with(k));
     if words.iter().any(key) && words.iter().all(|w| key(w) || LIKED_WORDS.contains(w)) {
         return if shuffle { Want::LikedShuffle } else { Want::Liked };
+    }
+    let asked: Vec<&str> = words.iter().copied().skip_while(|w| VERBS.contains(w)).collect();
+    if asked.iter().any(|w| MUSIC_WORDS.contains(w))
+        && asked.iter().all(|w| MUSIC_WORDS.contains(w) || MUSIC_FILLERS.contains(w) || VERBS.contains(w))
+    {
+        return if shuffle { Want::LikedShuffle } else { Want::Music };
     }
     if !shuffle && (WAVE.contains(&words.join(" ").as_str()) || asks_recommendations(&words)) {
         return Want::Wave;
@@ -312,8 +333,10 @@ pub fn phrase(text: &str) -> Option<Phrase> {
         return Some(Phrase::Shuffle(true));
     }
     let want = match want_of(&rest) {
-        Want::Find(_) => match rest.strip_prefix("плейлист ") {
-            Some(q) => return Some(Phrase::Play { want: Want::Find(Kind::Playlist), query: q.to_string() }),
+        Want::Find(_) => match playlist_name(&rest) {
+            // «Включи мой плейлист»: какой именно, знает модель, у неё есть список плейлистов.
+            Some(q) if q.is_empty() => return None,
+            Some(q) => return Some(Phrase::Play { want: Want::Find(Kind::Playlist), query: q }),
             None => Want::Find(Kind::Any),
         },
         w => w,
@@ -476,6 +499,33 @@ mod tests {
     }
 
     #[test]
+    fn want_of_understands_just_music() {
+        for q in ["музыка", "Музыку", "включи музыку", "какую-нибудь музыку", "просто музыку", "поставь мне какую нибудь музыку", "что-нибудь"] {
+            assert_eq!(want_of(q), Want::Music, "{q}");
+        }
+        assert_eq!(want_of("музыку вперемешку"), Want::LikedShuffle);
+        assert_eq!(want_of("любимая музыка"), Want::Liked);
+    }
+
+    #[test]
+    fn playlist_name_is_what_follows_the_word() {
+        assert_eq!(playlist_name("плейлист рок").as_deref(), Some("рок"));
+        assert_eq!(playlist_name("Мой плейлист рок").as_deref(), Some("рок"));
+        assert_eq!(playlist_name("включи мой плейлист").as_deref(), Some(""));
+        assert_eq!(playlist_name("Плейлист").as_deref(), Some(""));
+        assert_eq!(playlist_name("рок"), None);
+        assert_eq!(playlist_name("мой рок"), None);
+        assert_eq!(playlist_name(""), None);
+    }
+
+    #[test]
+    fn phrase_my_playlist() {
+        assert_eq!(phrase("жалюзи включи мой плейлист в спотифай"), None);
+        assert_eq!(phrase("включи мой плейлист рок в спотифай"), play(Want::Find(Kind::Playlist), "рок"));
+        assert_eq!(phrase("включи музыку в спотифай"), play(Want::Music, ""));
+    }
+
+    #[test]
     fn want_of_leaves_real_searches_alone() {
         assert_eq!(want_of("волна"), Want::Find(Kind::Any));
         assert_eq!(want_of("девятый вал волна"), Want::Find(Kind::Any));
@@ -483,6 +533,9 @@ mod tests {
         assert_eq!(want_of("песню моё любимое"), Want::Find(Kind::Any));
         assert_eq!(want_of("любимые песни кино"), Want::Find(Kind::Any));
         assert_eq!(want_of("мои песни"), Want::Find(Kind::Any));
+        assert_eq!(want_of("музыка нас связала"), Want::Find(Kind::Any));
+        assert_eq!(want_of("музыка для сна"), Want::Find(Kind::Any));
+        assert_eq!(want_of("нам"), Want::Find(Kind::Any));
         assert_eq!(want_of(""), Want::Find(Kind::Any));
     }
 
