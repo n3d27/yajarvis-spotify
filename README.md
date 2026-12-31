@@ -35,7 +35,7 @@
 
 - Колонка Яндекс с рутом и YaJarvis 0.11.9 или новее. Для 0.11.3–0.11.8 подходит версия плагина [0.3.6](https://github.com/n3d27/yajarvis-spotify/releases/tag/v0.3.6), для 0.11.0–0.11.2 — [0.3.4](https://github.com/n3d27/yajarvis-spotify/releases/tag/v0.3.4), для 0.10.28–0.10.39 — [0.3.3](https://github.com/n3d27/yajarvis-spotify/releases/tag/v0.3.3), для 0.10.16–0.10.27 — 0.1.x.
 - Spotify Premium и свой аккаунт Spotify.
-- Soloist на колонке — официальный плеер Spotify, без него музыке неоткуда играть. Если его ещё нет, плагин поставит его сам: нужен только ключ со страницы https://developer.spotify.com/dashboard/soloist и около 40 МБ места на колонке. Ставится сторонний пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite).
+- Soloist на колонке — официальный плеер Spotify, без него музыке неоткуда играть. Если его ещё нет, плагин поставит его сам: нужен только ключ со страницы https://developer.spotify.com/dashboard/soloist и около 40 МБ места на колонке (на Android — около 80 МБ и до 100 МБ под кэш). На Linux ставится сторонний пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite). На Android-станциях (Макс, Станция 1) плагин запускает официальный Soloist рядом с собой и выводит звук через проигрыватель YaJarvis (`aaudio-sink` / `mini1-pcm`), не меняя системный автозапуск и настройки Алисы.
 
 ## Установка
 
@@ -124,7 +124,7 @@ cargo test
 scripts/release.sh
 ```
 
-Для `scripts/release.sh` нужен rustup с целью `aarch64-unknown-linux-musl` и zig (для C-зависимостей). Скрипт соберёт `dist/jarvis-plugin-arm64.zip`.
+Для `scripts/release.sh` нужен rustup с целью `aarch64-unknown-linux-musl` и zig (для C-зависимостей и модуля вывода звука Android `libasound_module_pcm_jarvis.so`). Скрипт соберёт `dist/jarvis-plugin-arm64.zip`.
 
 ## Вопросы и ошибки
 

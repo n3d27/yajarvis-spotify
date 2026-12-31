@@ -166,7 +166,7 @@ impl Ctx {
         let dir = keys::soloist_dir(settings);
         let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
-        let duck = !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
+        let duck = !setup::android::enabled() && !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
         Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck }
     }
 
@@ -1402,7 +1402,7 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         }
         // Soloist ещё играет в петлю, а забирать звук оттуда уже некому: музыки не слышно, ждать её конца незачем.
         let mut unheard = false;
-        if let Some(env) = &env
+        if !setup::android::enabled() && let Some(env) = &env
             && let Some(on) = relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck)
         {
             let fits = relay::fits(env, on);
@@ -1550,6 +1550,7 @@ const PCM_WAIT: Duration = Duration::from_secs(4);
 
 /// Ретранслятор, если он настроен: команды входа и выхода. Тесты подменяют их через окружение.
 fn relay_setup(dir: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    if setup::android::enabled() { return None; }
     let split = |cmd: String| cmd.split_whitespace().map(String::from).collect::<Vec<_>>();
     let aplay = std::env::var("JARVIS_SPOTIFY_APLAY").map(split).unwrap_or_else(|_| relay::aplay_command());
     match std::env::var("JARVIS_SPOTIFY_CAPTURE") {
@@ -1611,6 +1612,7 @@ async fn mind_alice(speaker: Arc<Speaker>, level: Arc<tokio::sync::watch::Sender
 
 /// Плагин удаляют, а Soloist остаётся: дальше он играет сам, без петли и прокси, которые держал плагин.
 async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
+    if setup::android::enabled() { return; }
     let env = login.soloist_env(&PathBuf::from(format!("{root}/proc"))).unwrap_or_default();
     let looped = relay::arrange(dir, root, false) == Some(false) && !relay::fits(&env, false);
     let proxied = crate::proxy::saved(&PathBuf::from(DATA_DIR).join(PROXY_FILE)).is_some_and(|url| relay::has_var(&env, &format!("ALL_PROXY={url}")));
@@ -1654,6 +1656,7 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let setup = Setup::new(setup::Env { work: format!("{root}/tmp/soloist-setup").into(), ..Default::default() });
+        if setup::android::installed() { setup.reroute(&setup::android::home()); }
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change).with_setup(setup));
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
