@@ -1236,10 +1236,19 @@ impl Login {
         self.setup.via(proxy);
     }
 
+    /// Пускать ли звук Soloist на Android через сокет плагина.
+    pub fn soloist_duck(&self, on: bool) {
+        self.setup.set_duck(on);
+    }
+
     /// Окружение запущенного Soloist. `None` — не запущен или прямо сейчас ставится и меняется.
     pub fn soloist_env(&self, proc: &std::path::Path) -> Option<Vec<u8>> {
         if self.soloist_changing() {
             return None;
+        }
+        if setup::android::managed() {
+            let pid = self.setup.android_pid()?;
+            return std::fs::read(proc.join(pid.to_string()).join("environ")).ok();
         }
         let pid = std::fs::read_to_string(self.soloist_file("data/soloist.pid")).ok()?;
         std::fs::read(proc.join(pid.trim()).join("environ")).ok()

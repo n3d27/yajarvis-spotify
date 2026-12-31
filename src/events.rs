@@ -60,10 +60,25 @@ impl Events {
     }
 
     async fn send(&mut self, command: &str) -> Option<()> {
-        let text = json!({"type": "command", "command": command}).to_string();
-        // Маска обязательна, нулевая данных не меняет. Команды короче 126 байт: длина в одном байте.
-        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
-        frame.extend(text.as_bytes());
+        self.send_json(&json!({"type": "command", "command": command})).await
+    }
+
+    async fn send_json(&mut self, payload: &Value) -> Option<()> {
+        let text = payload.to_string();
+        let bytes = text.as_bytes();
+        // Маска обязательна, нулевая данных не меняет.
+        let mut frame = Vec::with_capacity(bytes.len() + 8);
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(0x80 | bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            return None;
+        }
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(bytes);
         self.stream.write_all(&frame).await.ok()
     }
 
@@ -106,21 +121,22 @@ impl Events {
 /// нагрузкой больше секунды. `None` — команда не для этого пути или не вышло: нужен `control.sh`.
 /// Ответ на паузу значит, что динамик свободен: Soloist закрывает его вместе с событием `paused`.
 pub async fn command(addr: &str, op: &Op) -> Option<()> {
-    let name = match op {
-        Op::Pause => "pause",
-        Op::Resume => "play",
-        Op::Next => "skip_next",
+    let (name, payload) = match op {
+        Op::Pause => ("pause", json!({"type": "command", "command": "pause"})),
+        Op::Resume => ("play", json!({"type": "command", "command": "play"})),
+        Op::Next => ("skip_next", json!({"type": "command", "command": "skip_next"})),
+        Op::Seek(ms) => ("seek", json!({"type": "command", "command": "seek", "position_ms": ms})),
         _ => return None,
     };
     let mut sent = false;
-    match tokio::time::timeout(COMMAND_WAIT, dispatch(addr, name, &mut sent)).await {
+    match tokio::time::timeout(COMMAND_WAIT, dispatch(addr, name, &payload, &mut sent)).await {
         Ok(done) => done,
         // Ответ опоздал, но трек, скорее всего, уже сменился: повтор перескочил бы ещё один.
         Err(_) => (sent && *op == Op::Next).then_some(()),
     }
 }
 
-async fn dispatch(addr: &str, name: &str, sent: &mut bool) -> Option<()> {
+async fn dispatch(addr: &str, name: &str, payload: &Value, sent: &mut bool) -> Option<()> {
     let mut ws = Events::handshake(addr).await?;
     let (mut accepted, mut sounding) = (false, false);
     loop {
@@ -133,7 +149,7 @@ async fn dispatch(addr: &str, name: &str, sent: &mut bool) -> Option<()> {
                     if v["is_active"] == false {
                         return None;
                     }
-                    ws.send(name).await?;
+                    ws.send_json(payload).await?;
                     *sent = true;
                 }
             }
@@ -162,4 +178,66 @@ fn parse(text: &[u8]) -> Option<SpotState> {
     }
     let v: Value = serde_json::from_str(text).ok()?;
     if v["type"] == "playback_state" { parse_state(&v) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn send_server_text(stream: &mut TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = vec![0x81, bytes.len() as u8];
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_ws_seek_sends_position_ms_and_waits_for_command_result() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut sock = reader.into_inner();
+            sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .await
+                .unwrap();
+            send_server_text(&mut sock, r#"{"type":"playback_state","status":"playing","is_active":true}"#).await;
+
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], 0x81);
+            assert_ne!(hdr[1] & 0x80, 0);
+            let len = match hdr[1] & 0x7f {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    sock.read_exact(&mut ext).await.unwrap();
+                    u16::from_be_bytes(ext) as usize
+                }
+                n => n as usize,
+            };
+            let mut mask = [0u8; 4];
+            sock.read_exact(&mut mask).await.unwrap();
+            let mut body = vec![0u8; len];
+            sock.read_exact(&mut body).await.unwrap();
+            for (i, b) in body.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            let received: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(received, json!({"type": "command", "command": "seek", "position_ms": 42500}));
+            send_server_text(&mut sock, r#"{"type":"command_result","command":"seek"}"#).await;
+        });
+
+        assert_eq!(command(&addr, &Op::Seek(42_500)).await, Some(()));
+        server.await.unwrap();
+    }
 }

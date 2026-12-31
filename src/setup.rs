@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::Duration;
 
 const RELEASE: &str = "https://github.com/Horohi/soloist-station-lite/releases/latest/download";
@@ -149,13 +149,34 @@ pub struct Setup {
     stage: Arc<Mutex<Stage>>,
     /// Прокси для Soloist, когда он ходит через VPN.
     via: Arc<Mutex<Option<String>>>,
+    /// Передавать ли звук Soloist на Android через сокет плагина.
+    duck: Arc<AtomicBool>,
+    /// PID процесса Soloist, запущенного плагином на Android.
+    android_pid: Arc<AtomicU32>,
     /// Номер последней работы: результат новой не должен стереть таймер прежней.
     turn: Arc<AtomicU64>,
 }
 
 impl Setup {
     pub fn new(env: Env) -> Setup {
-        Setup { env, child: Default::default(), stage: Arc::new(Mutex::new(Stage::Idle)), via: Arc::default(), turn: Arc::default() }
+        Setup {
+            env,
+            child: Default::default(),
+            stage: Arc::new(Mutex::new(Stage::Idle)),
+            via: Arc::default(),
+            duck: Arc::new(AtomicBool::new(true)),
+            android_pid: Arc::new(AtomicU32::new(0)),
+            turn: Arc::default(),
+        }
+    }
+
+    pub fn set_duck(&self, on: bool) {
+        self.duck.store(on, Ordering::Relaxed);
+    }
+
+    pub fn android_pid(&self) -> Option<u32> {
+        let pid = self.android_pid.load(Ordering::Relaxed);
+        (pid != 0).then_some(pid)
     }
 
     pub fn stage(&self) -> Stage {

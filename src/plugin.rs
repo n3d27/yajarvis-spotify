@@ -166,7 +166,8 @@ impl Ctx {
         let dir = keys::soloist_dir(settings);
         let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
-        let duck = !setup::android::enabled() && !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
+        let duck = (!setup::android::enabled() || setup::android::supports_relay())
+            && !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
         Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck }
     }
 
@@ -493,7 +494,8 @@ impl Shared {
     /// Команда Soloist в очередь: ответ ядру её не ждёт.
     fn order(&self, op: Op) {
         // Запуск идёт через `control.sh`: прямая команда обогнала бы его, и музыка заиграла бы после паузы.
-        let quick = self.flags.lock().unwrap().launched.is_none_or(|at| at.elapsed() >= LAUNCH_SETTLES);
+        let quick = setup::android::managed()
+            || self.flags.lock().unwrap().launched.is_none_or(|at| at.elapsed() >= LAUNCH_SETTLES);
         let _ = self.queue.send(Order { soloist: self.ctx.soloist.clone(), op, quick });
     }
 
@@ -683,6 +685,7 @@ impl Shared {
             return;
         }
         let c = &self.ctx;
+        let started = Instant::now();
         let reach = c.soloist.reach().await;
         let logged_out = matches!(reach, Reach::LoggedOut);
         let now = Instant::now();
@@ -695,6 +698,12 @@ impl Shared {
             self.mind_silence(sp);
         }
         let mut cached = self.cache.seen.lock().unwrap();
+        // Пока шёл опрос, оптимистичная перемотка или событие WS успели записать более свежее состояние.
+        if cached.at.is_some_and(|at| at > started) {
+            drop(cached);
+            self.cache.busy.store(false, Ordering::Release);
+            return;
+        }
         if seen.sp.is_some() {
             seen.good = Some(now);
         } else if let (Some(last), Some(good)) = (cached.sp.clone(), cached.good)
@@ -1125,9 +1134,31 @@ impl Shared {
             Req::Next => self.skip(Op::Next).await.map(|()| json!(true)),
             Req::Prev => self.skip(Op::Prev).await.map(|()| json!(true)),
             Req::Seek { delta, abs } => {
-                let pos = self.seen().sp.map_or(0, |s| s.pos_ms);
-                match music::seek_target(pos, delta, abs) {
-                    Some(ms) => self.transport(Op::Seek(ms)).await.map(|()| json!(true)),
+                let seen = {
+                    let s = self.seen();
+                    if s.at.is_none() { self.seen_fresh().await } else { s }
+                };
+                if let Some(e) = seen.err {
+                    return Err(e);
+                }
+                let pos_ms = seen.sp.as_ref().map_or(0, |s| s.pos_ms);
+                match music::seek_target(pos_ms, delta, abs) {
+                    Some(ms) => {
+                        {
+                            let mut cached = self.cache.seen.lock().unwrap();
+                            if let Some(sp) = cached.sp.as_mut() {
+                                sp.pos_ms = ms;
+                                let now = Some(Instant::now());
+                                cached.at = now;
+                                cached.good = now;
+                            }
+                        }
+                        if let Some(relay) = &self.relay {
+                            relay.flush();
+                        }
+                        self.order(Op::Seek(ms));
+                        Ok(json!(true))
+                    }
                     None => Err(UNKNOWN.into()),
                 }
             }
@@ -1378,12 +1409,18 @@ async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: String, core: HostLink, 
 /// Держит Soloist запущенным так, как просят настройки: через VPN, если он включён для Spotify, и со звуком
 /// через плагин, если музыку просили приглушать. То и другое плеер узнаёт только при запуске, поэтому
 /// его приходится перезапускать: один раз и когда музыки не слышно. Если ничего не включали, не трогает.
-async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: String, core: HostLink) {
+async fn guide_soloist(
+    state: Arc<Mutex<Shared>>,
+    login: Arc<Login>,
+    root: String,
+    core: HostLink,
+    initial_sound: Option<Vec<tokio::task::JoinHandle<()>>>,
+) {
     let file = PathBuf::from(DATA_DIR).join(PROXY_FILE);
     let proc = PathBuf::from(format!("{root}/proc"));
     let mut road = net::road();
     let mut proxy: Option<Proxy> = None;
-    let mut sound: Option<[tokio::task::JoinHandle<()>; 2]> = None;
+    let mut sound: Option<Vec<tokio::task::JoinHandle<()>>> = initial_sound;
     let mut tries = 0;
     loop {
         let sh = state.lock().unwrap().clone();
@@ -1400,29 +1437,56 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
             login.soloist_via(vpn.then(|| r.url.clone()));
             right = !vpn || uses(&r.url);
         }
-        // Soloist ещё играет в петлю, а забирать звук оттуда уже некому: музыки не слышно, ждать её конца незачем.
+        // Soloist ещё играет в петлю/сокет, а забирать звук оттуда уже некому: музыки не слышно, ждать её конца незачем.
         let mut unheard = false;
-        if !setup::android::enabled() && let Some(env) = &env
-            && let Some(on) = relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck)
-        {
-            let fits = relay::fits(env, on);
-            unheard = !on && !fits;
-            right &= fits;
-        }
-        match (sound.is_some(), relay_setup(&sh.ctx.dir).is_some()) {
-            (false, true) => {
-                sound = start_relay(&sh.ctx.dir, core.clone()).map(|(volume, task)| {
-                    sh.speaker.shared.store(true, Ordering::Relaxed);
-                    state.lock().unwrap().relay = Some(volume.clone());
-                    [task, tokio::spawn(mind_alice(sh.speaker.clone(), sh.level.clone(), volume))]
-                });
+        if setup::android::managed() {
+            let want_relay = sh.ctx.duck && setup::android::supports_relay();
+            match (sound.is_some(), want_relay) {
+                (false, true) => {
+                    sound = start_android_relay(core.clone()).map(|(volume, task)| {
+                        sh.speaker.shared.store(true, Ordering::Relaxed);
+                        state.lock().unwrap().relay = Some(volume);
+                        vec![task]
+                    });
+                }
+                (true, false) => {
+                    sh.speaker.shared.store(false, Ordering::Relaxed);
+                    state.lock().unwrap().relay = None;
+                    sound.take().into_iter().flatten().for_each(|t| t.abort());
+                    let _ = std::fs::remove_file(setup::android::relay_sock());
+                }
+                _ => {}
             }
-            (true, false) => {
-                sh.speaker.shared.store(false, Ordering::Relaxed);
-                state.lock().unwrap().relay = None;
-                sound.take().into_iter().flatten().for_each(|t| t.abort());
+            let relay_ready = sound.is_some() && want_relay;
+            login.soloist_duck(relay_ready);
+            if let Some(env) = &env {
+                let fits = setup::android::fits(env, relay_ready);
+                unheard = !relay_ready && !fits;
+                right &= fits;
             }
-            _ => {}
+        } else if !setup::android::enabled() {
+            if let Some(env) = &env
+                && let Some(on) = relay::arrange(&sh.ctx.dir, &root, sh.ctx.duck)
+            {
+                let fits = relay::fits(env, on);
+                unheard = !on && !fits;
+                right &= fits;
+            }
+            match (sound.is_some(), relay_setup(&sh.ctx.dir).is_some()) {
+                (false, true) => {
+                    sound = start_relay(&sh.ctx.dir, core.clone()).map(|(volume, task)| {
+                        sh.speaker.shared.store(true, Ordering::Relaxed);
+                        state.lock().unwrap().relay = Some(volume.clone());
+                        vec![task, tokio::spawn(mind_alice(sh.speaker.clone(), sh.level.clone(), volume))]
+                    });
+                }
+                (true, false) => {
+                    sh.speaker.shared.store(false, Ordering::Relaxed);
+                    state.lock().unwrap().relay = None;
+                    sound.take().into_iter().flatten().for_each(|t| t.abort());
+                }
+                _ => {}
+            }
         }
         // Пока Soloist перезапускается, его окружения не видно: это ещё не успех. А пока ядро не сказало, какой
         // дорогой идти, не перезапускаем: он ушёл бы мимо VPN.
@@ -1455,8 +1519,29 @@ fn spawn_queue(
 ) -> tokio::sync::mpsc::UnboundedSender<Order> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Order>();
     tokio::spawn(async move {
-        while let Some(Order { soloist, op, quick }) = rx.recv().await {
+        let mut carry: Option<Order> = None;
+        loop {
+            let mut order = match carry.take() {
+                Some(o) => o,
+                None => match rx.recv().await {
+                    Some(o) => o,
+                    None => break,
+                },
+            };
+            // Склеиваем подряд идущие перемотки: Soloist получает только последнюю позицию.
+            if matches!(order.op, Op::Seek(_)) {
+                while let Ok(next) = rx.try_recv() {
+                    if matches!(next.op, Op::Seek(_)) {
+                        order = next;
+                    } else {
+                        carry = Some(next);
+                        break;
+                    }
+                }
+            }
+            let Order { soloist, op, quick } = order;
             let pause = matches!(op, Op::Pause);
+            let seek = matches!(op, Op::Seek(_));
             if quick && op == Op::Resume {
                 speaker.free().await;
             }
@@ -1474,7 +1559,7 @@ fn spawn_queue(
                 Ok(()) => {}
                 Err(e) => eprintln!("spotify-плагин: {e}"),
             }
-            if rx.is_empty() {
+            if carry.is_none() && rx.is_empty() && !(direct && seek) {
                 // Свежее состояние после серии команд, мимо `busy`: опрос мог начаться до команды.
                 let sp = soloist.now().await.filter(|s| !s.status.is_empty());
                 let mut seen = cache.seen.lock().unwrap();
@@ -1571,6 +1656,26 @@ fn start_relay(dir: &Path, core: HostLink) -> Option<(relay::Volume, tokio::task
     Some((volume.clone(), relay::spawn(capture, volume, aplay, core)))
 }
 
+/// Звук Soloist на Android через приватный Unix-сокет в ядро и затем в `aaudio-sink`.
+fn start_android_relay(core: HostLink) -> Option<(relay::Volume, tokio::task::JoinHandle<()>)> {
+    let sink = setup::android::aaudio_sink()?;
+    let sock = setup::android::relay_sock();
+    let listener = match relay::bind_android(&sock) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("spotify-плагин: сокет звука Spotify не открылся: {e}");
+            return None;
+        }
+    };
+    eprintln!("spotify-плагин: звук Spotify идёт через ядро");
+    let volume = relay::Volume::default();
+    let core: relay::Core = Arc::new(move |method, params| {
+        let core = core.clone();
+        Box::pin(async move { core.call(method, params, PCM_WAIT).await })
+    });
+    Some((volume.clone(), relay::spawn_android(listener, volume, sink, core)))
+}
+
 /// Как часто смотреть, не заговорила ли Алиса.
 const ALICE_EVERY: Duration = Duration::from_millis(100);
 
@@ -1638,9 +1743,22 @@ impl SpotifyPlugin {
         let addr = settings.get("soloist_ws").and_then(Value::as_str).unwrap_or(WS_ADDR).to_string();
         let root = settings.get("root_dir").and_then(Value::as_str).unwrap_or("");
         let speaker = Arc::new(Speaker::new(root));
+        let ctx = Ctx::build(settings, None);
+        let initial_duck = ctx.duck;
+        let mut initial_sound: Option<Vec<tokio::task::JoinHandle<()>>> = None;
+        let mut initial_relay: Option<relay::Volume> = None;
+        if let Some(core) = core.clone()
+            && setup::android::supports_relay()
+            && initial_duck
+            && let Some((volume, task)) = start_android_relay(core)
+        {
+            speaker.shared.store(true, Ordering::Relaxed);
+            initial_relay = Some(volume);
+            initial_sound = Some(vec![task]);
+        }
         let state = Arc::new(Mutex::new(Shared {
-            ctx: Arc::new(Ctx::build(settings, None)),
-            relay: None,
+            ctx: Arc::new(ctx),
+            relay: initial_relay.clone(),
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
@@ -1656,13 +1774,14 @@ impl SpotifyPlugin {
         let st = state.clone();
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let setup = Setup::new(setup::Env { work: format!("{root}/tmp/soloist-setup").into(), ..Default::default() });
+        setup.set_duck(if setup::android::managed() { initial_relay.is_some() } else { initial_duck });
         if setup::android::installed() { setup.reroute(&setup::android::home()); }
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change).with_setup(setup));
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
             tokio::spawn(net::follow(core.clone()));
         }
-        let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core)));
+        let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core, initial_sound)));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, root: root.to_string() };
         p.apply(settings, true);
         p
@@ -1862,6 +1981,9 @@ impl Plugin for SpotifyPlugin {
             h.abort();
         }
         if let Some(h) = &self.watch {
+            h.abort();
+        }
+        if let Some(h) = &self.guide {
             h.abort();
         }
     }

@@ -108,7 +108,7 @@ mod harness {
         w.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
         w.write_all(&message(&json!({"type": "auth_state", "logged_in": true}).to_string())).await.unwrap();
         w.write_all(&message(&state(&solo))).await.unwrap();
-        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let reader = tokio::spawn(async move {
             while let Ok(first) = r.read_u8().await {
                 let Ok(second) = r.read_u8().await else { return };
@@ -120,7 +120,7 @@ mod harness {
                 assert_eq!(data[..4], [0; 4]);
                 match first {
                     0x8a => assert_eq!(&data[4..], b"hi"),
-                    _ => tx.send(serde_json::from_slice::<Value>(&data[4..]).unwrap()["command"].as_str().unwrap().into()).unwrap(),
+                    _ => tx.send(serde_json::from_slice::<Value>(&data[4..]).unwrap()).unwrap(),
                 }
             }
         });
@@ -139,14 +139,16 @@ mod harness {
                 },
                 c = commands.recv() => {
                     let Some(c) = c else { break };
-                    if c == "get_state" {
+                    let name = c["command"].as_str().unwrap().to_string();
+                    if name == "get_state" {
                         w.write_all(&message(&state(&solo))).await.unwrap();
                         continue;
                     }
-                    let (verb, becomes) = match c.as_str() {
-                        "pause" => ("pause", "paused"),
-                        "play" => ("play", "playing"),
-                        "skip_next" => ("next", ""),
+                    let (verb, becomes) = match name.as_str() {
+                        "pause" => ("pause".to_string(), "paused"),
+                        "play" => ("play".to_string(), "playing"),
+                        "skip_next" => ("next".to_string(), ""),
+                        "seek" => (format!("seek {}", c["position_ms"].as_u64().unwrap()), ""),
                         other => panic!("{other}"),
                     };
                     for file in ["log", "direct"] {
@@ -160,7 +162,7 @@ mod harness {
                     if std::fs::copy(solo.join(format!("{becomes}.json")), solo.join("now.json")).is_ok() {
                         let _ = w.write_all(&message(&state(&solo))).await;
                     }
-                    let _ = w.write_all(&message(&json!({"type": "command_result", "command": c}).to_string())).await;
+                    let _ = w.write_all(&message(&json!({"type": "command_result", "command": name}).to_string())).await;
                 }
             }
         }
@@ -554,7 +556,7 @@ async fn repeat_stuck_at_the_end_starts_again() {
         assert_eq!(p.music("state", json!(null)).await["state"]["active"], true);
         ms(500).await;
     }
-    assert_eq!(p.log(), ["ctl seek 0"], "перемотка одна, пока Soloist её выполняет");
+    assert_eq!(p.log(), ["seek 0"], "перемотка одна, пока Soloist её выполняет");
     p.finish().await;
 }
 
@@ -566,7 +568,7 @@ async fn repeat_waiting_on_the_last_seconds_starts_again() {
         p.music("state", json!(null)).await;
         ms(500).await;
     }
-    assert_eq!(p.log(), ["ctl seek 0"]);
+    assert_eq!(p.log(), ["seek 0"]);
     p.finish().await;
 }
 
@@ -880,9 +882,10 @@ async fn transport_ops_reach_soloist() {
     p.music("repeat", json!({"on": false})).await;
     // Фикстура стоит на 62.762 с.
     p.music("seek", json!({"delta": 10})).await;
+    p.wait_log(7).await;
     // Так шлёт ядро: `abs` — признак, сама позиция в `delta`.
     p.music("seek", json!({"delta": 5.0, "abs": true})).await;
-    assert_eq!(p.wait_log(8).await, ["prev", "next", "pause", "play", "repeat track", "repeat off", "ctl seek 72762", "ctl seek 5000"]);
+    assert_eq!(p.wait_log(8).await, ["prev", "next", "pause", "play", "repeat track", "repeat off", "seek 72762", "seek 5000"]);
     p.finish().await;
 }
 

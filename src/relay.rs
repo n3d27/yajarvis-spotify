@@ -12,13 +12,14 @@
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use jarvis_plugin_sdk::{Value, json};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 
 /// Вызов метода ядра: `music.pcm`, `music.state`. `Err` — ядро его не умеет или занято.
 pub type Core = Arc<dyn Fn(&'static str, Value) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send>> + Send + Sync>;
@@ -27,6 +28,8 @@ pub type Core = Arc<dyn Fn(&'static str, Value) -> Pin<Box<dyn Future<Output = R
 pub const NORMAL: f32 = 0.95;
 /// 40 мс S16_LE 48 кГц стерео.
 const CHUNK: usize = 7680;
+/// ~21,3 мс S16_LE 48 кГц стерео (2 × 512 фреймов `aaudio-sink`, base64 = 5464 байта <= 30720).
+const ANDROID_CHUNK: usize = 4096;
 /// Один сэмпл обоих каналов: порции для ядра кратны ему.
 const FRAME: usize = 4;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -167,10 +170,17 @@ pub fn available(soloist_dir: &Path) -> bool {
     std::fs::read_to_string(soloist_dir.join(SOLOIST_CONF)).is_ok_and(|c| c.contains("Loopback"))
 }
 
-/// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук, говорит ли Алиса и подключён
-/// ли сейчас к общему микшеру наш `aplay`.
+/// Громкость, которую задаёт ядро через `volume`, когда последний раз был слышен звук, говорит ли Алиса,
+/// подключён ли сейчас к общему микшеру наш вывод и счётчик сброса буфера при перемотке.
 #[derive(Clone)]
-pub struct Volume(Arc<AtomicU32>, Arc<Mutex<Option<Instant>>>, Arc<AtomicU32>, Arc<AtomicBool>);
+pub struct Volume(
+    Arc<AtomicU32>,
+    Arc<Mutex<Option<Instant>>>,
+    Arc<AtomicU32>,
+    Arc<AtomicBool>,
+    Arc<AtomicU64>,
+    Arc<tokio::sync::Notify>,
+);
 
 /// Как ядро приглушает музыку под голосом (`music_gain` в YaJarvis): доля громкости и потолок.
 const DUCK_RATIO: f32 = 0.22;
@@ -178,7 +188,14 @@ const DUCK_MAX: f32 = 0.18;
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume(Arc::new(AtomicU32::new(NORMAL.to_bits())), Arc::default(), Arc::new(AtomicU32::new(f32::INFINITY.to_bits())), Arc::default())
+        Volume(
+            Arc::new(AtomicU32::new(NORMAL.to_bits())),
+            Arc::default(),
+            Arc::new(AtomicU32::new(f32::INFINITY.to_bits())),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+        )
     }
 }
 
@@ -194,6 +211,14 @@ impl Volume {
     pub fn hush(&self, full: Option<f32>) {
         let cap = full.map_or(f32::INFINITY, |v| (v * DUCK_RATIO).min(DUCK_MAX));
         self.2.store(cap.to_bits(), Ordering::Relaxed);
+    }
+    /// Немедленно сбросить старый буфер вывода (перемотка).
+    pub fn flush(&self) {
+        self.4.fetch_add(1, Ordering::Release);
+        self.5.notify_waiters();
+    }
+    fn flush_seq(&self) -> u64 {
+        self.4.load(Ordering::Acquire)
     }
     /// Soloist сейчас играет через плагин. Одного конфига мало: обновление Soloist переписывает
     /// `start.sh`, и он снова занимает динамик сам.
@@ -257,14 +282,22 @@ impl Told {
     }
 }
 
+/// Куда плагин выводит возвращённый ядром PCM.
+#[derive(Clone, Debug)]
+pub enum OutputSink {
+    Alsa(Vec<String>),
+    Android(PathBuf),
+}
+
 /// Бесконечный цикл: держит `arecord` на loopback, при звуке открывает вывод, после тишины
 /// отпускает его. Упавший `arecord` перезапускается.
 pub fn spawn(capture: Vec<String>, volume: Volume, aplay: Vec<String>, core: Core) -> tokio::task::JoinHandle<()> {
+    let sink = OutputSink::Alsa(aplay);
     tokio::spawn(async move {
         let mut told = Told::default();
         loop {
             let began = Instant::now();
-            if let Err(e) = run(&capture, &volume, &aplay, &core).await
+            if let Err(e) = run(&capture, &volume, &sink, &core).await
                 && told.news(&e.to_string(), volume.heard_since(began), Instant::now())
             {
                 eprintln!("spotify-плагин: звук Spotify: {e}");
@@ -274,7 +307,199 @@ pub fn spawn(capture: Vec<String>, volume: Volume, aplay: Vec<String>, core: Cor
     })
 }
 
-async fn run(capture: &[String], volume: &Volume, aplay: &[String], core: &Core) -> std::io::Result<()> {
+/// Открывает приватный Unix-сокет, в который `libasound_module_pcm_jarvis.so` шлёт PCM Soloist на Android.
+pub fn bind_android(sock_path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::remove_file(sock_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(sock_path)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Бесконечный цикл приёма PCM от Soloist через Unix-сокет на Android -> `music.pcm` -> `aaudio-sink`.
+pub fn spawn_android(listener: UnixListener, volume: Volume, sink: PathBuf, core: Core) -> tokio::task::JoinHandle<()> {
+    let sink = OutputSink::Android(sink);
+    tokio::spawn(async move {
+        run_android(listener, &volume, &sink, &core).await;
+    })
+}
+
+async fn run_android(listener: UnixListener, volume: &Volume, sink: &OutputSink, core: &Core) {
+    let mut told = Told::default();
+    let mut pending: Option<UnixStream> = None;
+    loop {
+        let stream = match pending.take() {
+            Some(s) => s,
+            None => match listener.accept().await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    if told.news(&e.to_string(), false, Instant::now()) {
+                        eprintln!("spotify-плагин: звук Spotify: {e}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            },
+        };
+        pending = session_android(stream, &listener, volume, sink, core, &mut told).await;
+    }
+}
+
+fn drain_nonblocking(stream: &UnixStream, scratch: &mut [u8]) -> bool {
+    loop {
+        match stream.try_read(scratch) {
+            Ok(0) => return false,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn session_android(
+    mut stream: UnixStream,
+    listener: &UnixListener,
+    volume: &Volume,
+    sink: &OutputSink,
+    core: &Core,
+    told: &mut Told,
+) -> Option<UnixStream> {
+    let mut buf = vec![0u8; ANDROID_CHUNK];
+    let mut drain = vec![0u8; 4096];
+    let mut filled = 0usize;
+    loop {
+        // Ожидание первого ненулевого звука; новое соединение сразу вытесняет старое.
+        let mut audible_ready = false;
+        while !audible_ready {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    if let Ok((next, _)) = accepted {
+                        return Some(next);
+                    }
+                }
+                res = stream.read(&mut buf[filled..]) => {
+                    match res {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => filled += n,
+                    }
+                }
+            }
+            let whole = filled / FRAME * FRAME;
+            if whole > 0 {
+                if audible(&buf[..whole]) {
+                    audible_ready = true;
+                } else {
+                    buf.copy_within(whole..filled, 0);
+                    filled -= whole;
+                }
+            }
+        }
+
+        let mut out = Output::new(sink, core, volume);
+        let mut gain = volume.get();
+        let mut heard = Instant::now();
+        let mut last_flush = volume.flush_seq();
+        let began = Instant::now();
+        loop {
+            if volume.flush_seq() != last_flush {
+                out.abort_now().await;
+                if !drain_nonblocking(&stream, &mut drain) {
+                    return None;
+                }
+                filled = 0;
+                gain = volume.get();
+                last_flush = volume.flush_seq();
+                break;
+            }
+            let whole = filled / FRAME * FRAME;
+            if whole > 0 {
+                if audible(&buf[..whole]) {
+                    heard = Instant::now();
+                    volume.heard();
+                } else if heard.elapsed() >= IDLE {
+                    out.finish().await;
+                    filled = 0;
+                    break;
+                }
+                let next = next_gain(gain, volume.get());
+                scale(&mut buf[..whole], gain, next);
+                gain = next;
+                if let Err(e) = out.play(&buf[..whole]).await {
+                    if told.news(&e.to_string(), volume.heard_since(began), Instant::now()) {
+                        eprintln!("spotify-плагин: звук Spotify: {e}");
+                    }
+                    out.abort_now().await;
+                    filled = 0;
+                    break;
+                }
+                buf.copy_within(whole..filled, 0);
+                filled -= whole;
+            }
+            let notified = volume.5.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if volume.flush_seq() != last_flush {
+                out.abort_now().await;
+                if !drain_nonblocking(&stream, &mut drain) {
+                    return None;
+                }
+                filled = 0;
+                gain = volume.get();
+                last_flush = volume.flush_seq();
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {
+                    out.abort_now().await;
+                    if !drain_nonblocking(&stream, &mut drain) {
+                        return None;
+                    }
+                    filled = 0;
+                    gain = volume.get();
+                    last_flush = volume.flush_seq();
+                    break;
+                }
+                accepted = listener.accept() => {
+                    if let Ok((next, _)) = accepted {
+                        out.abort_now().await;
+                        return Some(next);
+                    }
+                }
+                read = tokio::time::timeout(IDLE, stream.read(&mut buf[filled..])) => {
+                    match read {
+                        Ok(Ok(0)) => {
+                            if volume.flush_seq() != last_flush {
+                                out.abort_now().await;
+                            } else {
+                                out.finish().await;
+                            }
+                            return None;
+                        }
+                        Ok(Ok(n)) => filled += n,
+                        Ok(Err(_)) => {
+                            out.abort_now().await;
+                            return None;
+                        }
+                        Err(_) => {
+                            out.finish().await;
+                            filled = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run(capture: &[String], volume: &Volume, sink: &OutputSink, core: &Core) -> std::io::Result<()> {
     let mut rec = tokio::process::Command::new(&capture[0])
         .args(&capture[1..])
         .stdin(Stdio::null())
@@ -290,7 +515,7 @@ async fn run(capture: &[String], volume: &Volume, aplay: &[String], core: &Core)
             return Err(std::io::Error::other("arecord завершился"));
         }
         // Тишину не играем: вывод без музыки не держим.
-        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(aplay, core, volume)).await? {
+        if audible(&buf[..n]) && !session(&mut input, &mut buf, n, volume, Output::new(sink, core, volume)).await? {
             return Err(std::io::Error::other("arecord завершился"));
         }
     }
@@ -337,14 +562,16 @@ async fn session(
     result
 }
 
-/// Куда уходит звук: ядру, а то, что оно вернуло, — системному `aplay`.
+/// Куда уходит звук: ядру, а то, что оно вернуло, — системному `aplay` или `aaudio-sink`.
 struct Output<'a> {
-    aplay: &'a [String],
+    sink: &'a OutputSink,
     core: &'a Core,
     volume: &'a Volume,
     first: bool,
     /// Ядро ведёт поток. None — играем сами и иногда спрашиваем снова.
     active: bool,
+    /// Ядро само выводит звук с таймером (Bluetooth-микшер / мультирум): локальный вывод нужно закрыть.
+    paced: bool,
     ask_at: Option<Instant>,
     /// Bluetooth-выход, который назвало ядро. None — динамик Станции.
     device: Option<String>,
@@ -386,8 +613,8 @@ struct Local {
 }
 
 impl<'a> Output<'a> {
-    fn new(aplay: &'a [String], core: &'a Core, volume: &'a Volume) -> Self {
-        Self { aplay, core, volume, first: true, active: false, ask_at: Some(Instant::now()), device: None, local: None }
+    fn new(sink: &'a OutputSink, core: &'a Core, volume: &'a Volume) -> Self {
+        Self { sink, core, volume, first: true, active: false, paced: false, ask_at: Some(Instant::now()), device: None, local: None }
     }
 
     /// Спросить ядро, что играть здесь. None — всё, как есть.
@@ -403,13 +630,15 @@ impl<'a> Output<'a> {
             Err(e) => {
                 // Без `music.pcm` в ядре больше не спрашиваем, а сбой бывает и разовым.
                 self.ask_at = (!e.contains("недоступен")).then(|| Instant::now() + ASK_AGAIN);
-                (self.active, self.device) = (false, None);
+                (self.active, self.paced, self.device) = (false, false, None);
                 return None;
             }
         };
         self.device = reply["device"].as_str().filter(|s| !s.is_empty()).map(String::from);
         self.active = reply["active"].as_bool().unwrap_or(false);
+        self.paced = reply["paced"].as_bool().unwrap_or(false);
         if !self.active {
+            self.paced = false;
             self.ask_at = Some(Instant::now() + ASK_AGAIN);
             return None;
         }
@@ -422,30 +651,55 @@ impl<'a> Output<'a> {
     }
 
     async fn write(&mut self, pcm: &[u8]) -> std::io::Result<()> {
-        // Ядро играет само: свой вывод освобождаем, иначе он держал бы колонку или динамик.
-        if pcm.is_empty() || self.local.as_ref().is_some_and(|l| l.device != self.device) {
+        // Ядро играет само (`paced: true`): свой вывод освобождаем, иначе он держал бы колонку или динамик.
+        // При пустом ответе с `paced: false` (пребуфер винила 0,55 с) `aaudio-sink` не закрываем.
+        if (pcm.is_empty() && self.paced) || self.local.as_ref().is_some_and(|l| l.device != self.device) {
             self.close().await;
         }
         if pcm.is_empty() {
             return Ok(());
         }
         if self.local.is_none() {
-            let mut child = Player::start(
-                tokio::process::Command::new(&self.aplay[0])
-                    .args(&self.aplay[1..])
-                    .args(["-D", self.device.as_deref().unwrap_or("default")])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null()),
-            )?;
-            let input = child.0.stdin.take().ok_or_else(|| std::io::Error::other("нет входа aplay"))?;
+            let mut cmd = match self.sink {
+                OutputSink::Alsa(aplay) => {
+                    let mut c = tokio::process::Command::new(&aplay[0]);
+                    c.args(&aplay[1..]).args(["-D", self.device.as_deref().unwrap_or("default")]);
+                    c
+                }
+                OutputSink::Android(path) => {
+                    let mut c = tokio::process::Command::new(path);
+                    c.args(["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", "2"])
+                        .env("PATH", "/system/bin:/vendor/bin")
+                        .env("ANDROID_ROOT", "/system")
+                        .env("ANDROID_DATA", "/data");
+                    c
+                }
+            };
+            let mut child = Player::start(cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()))?;
+            let input = child.0.stdin.take().ok_or_else(|| std::io::Error::other("нет входа вывода звука"))?;
             self.local = Some(Local { child, input, device: self.device.clone() });
             self.volume.3.store(self.device.is_none(), Ordering::Relaxed);
         }
         let Some(local) = self.local.as_mut() else { return Ok(()) };
         tokio::time::timeout(WRITE_TIMEOUT, local.input.write_all(pcm))
             .await
-            .map_err(|_| std::io::Error::other("ALSA не принимает звук"))?
+            .map_err(|_| std::io::Error::other("вывод звука не принимает данные"))?
+    }
+
+    /// Немедленно оборвать текущий вывод без доигрывания хвоста (перемотка/сброс).
+    async fn abort_now(&mut self) {
+        self.first = true;
+        self.active = false;
+        self.paced = false;
+        self.ask_at = Some(Instant::now());
+        let Some(Local { mut child, input, .. }) = self.local.take() else { return };
+        // SIGINT до закрытия входа: aaudio-sink ставит g_stop=1 и пропускает ожидание requestStop.
+        child.interrupt();
+        drop(input);
+        if tokio::time::timeout(Duration::from_millis(300), child.0.wait()).await.is_err() {
+            let _ = child.0.kill().await;
+        }
+        self.volume.3.store(false, Ordering::Relaxed);
     }
 
     /// Конец звука: ядро и `aplay` доигрывают принятое.
@@ -532,5 +786,88 @@ mod tests {
         assert_eq!(v.get(), 1.0);
         v.heard();
         assert!(v.live());
+    }
+
+    #[tokio::test]
+    async fn android_relay_routes_music_pcm_keeps_sink_during_vinyl_prebuffer_and_flushes_on_seek() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("spotify-android-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("pcm.sock");
+        let log = dir.join("spawns.log");
+        let out_file = dir.join("out.pcm");
+        let fake_sink = dir.join("fake-sink");
+        std::fs::write(
+            &fake_sink,
+            format!("#!/bin/sh\nexport PATH=/usr/bin:/bin\necho start >> {}\nexec cat >> {}\n", log.display(), out_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_sink, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+        let calls_ref = calls.clone();
+        let core: Core = Arc::new(move |method, params| {
+            let calls_ref = calls_ref.clone();
+            Box::pin(async move {
+                assert_eq!(method, "music.pcm");
+                let first = params["first"].as_bool().unwrap_or(false);
+                let raw = params["pcm"].as_str().unwrap_or("").to_string();
+                let n = {
+                    let mut g = calls_ref.lock().unwrap();
+                    g.push((first, raw.len()));
+                    g.len()
+                };
+                if n == 2 {
+                    // Эмуляция пребуфера винила: active=true, paced=false, пустой pcm.
+                    return Ok(json!({"active": true, "paced": false, "pcm": ""}));
+                }
+                Ok(json!({"active": true, "paced": false, "pcm": raw}))
+            })
+        });
+
+        let listener = bind_android(&sock).unwrap();
+        let volume = Volume::default();
+        volume.set(0.5);
+        let task = spawn_android(listener, volume.clone(), fake_sink, core);
+
+        let mut client = UnixStream::connect(&sock).await.unwrap();
+        let sample = pcm(&[1000, -1000]).repeat(64); // 256 байт
+        client.write_all(&sample).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(volume.live());
+
+        // Второй чанк получит пустой пребуфер винила, третий — обычный PCM.
+        client.write_all(&sample).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        client.write_all(&sample).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let spawns_before = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert_eq!(spawns_before, 1, "пребуфер винила не должен перезапускать sink");
+
+        // Сброс при перемотке обрывает текущий sink и на следующем звуке снова шлёт first=true.
+        volume.flush();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client.write_all(&sample).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Новое соединение (как из sink.c::stop_stream) также вытесняет старое и шлёт first=true.
+        let mut client2 = UnixStream::connect(&sock).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client2.write_all(&sample).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(client);
+        drop(client2);
+
+        let recorded = calls.lock().unwrap().clone();
+        assert!(recorded.len() >= 5, "recorded={recorded:?}");
+        assert!(recorded[0].0, "первый вызов должен иметь first=true");
+        assert!(!recorded[1].0 && !recorded[2].0, "recorded={recorded:?}");
+        assert_eq!(recorded.iter().filter(|(first, _)| *first).count(), 3, "после flush и reconnect должен быть first=true: {recorded:?}");
+        assert!(std::fs::read(&out_file).unwrap_or_default().len() > 0);
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

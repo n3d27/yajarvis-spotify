@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::{env, fs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -20,6 +21,7 @@ const LIBS_HASH: &str = "f464519d55780e5dc41d5d44fef9f1566ee1ca2c9b39a00e1325ea1
 const MODULE: &str = "libasound_module_pcm_jarvis.so";
 const CA_FILE: &str = "ca-certificates.crt";
 const LOG_FILE: &str = "soloist.log";
+const RELAY_SOCK: &str = "pcm.sock";
 const CA_DIRS: &[&str] = &[
     "/apex/com.android.conscrypt/cacerts",
     "/system/etc/security/cacerts",
@@ -64,6 +66,26 @@ pub(crate) fn home() -> PathBuf {
 
 pub(crate) fn log() -> PathBuf {
     home().join(LOG_FILE)
+}
+
+pub(crate) fn relay_sock() -> PathBuf {
+    home().join(RELAY_SOCK)
+}
+
+pub(crate) fn aaudio_sink() -> Option<PathBuf> {
+    let cwd = env::current_dir().ok()?;
+    sink_for(&cwd)
+        .ok()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("aaudio-sink"))
+}
+
+pub(crate) fn supports_relay() -> bool {
+    managed() && aaudio_sink().is_some()
+}
+
+pub(crate) fn fits(env: &[u8], duck: bool) -> bool {
+    let var = format!("JARVIS_ANDROID_RELAY_SOCK={}", relay_sock().display());
+    crate::relay::has_var(env, &var) == duck
 }
 
 pub(crate) fn managed() -> bool {
@@ -406,6 +428,7 @@ async fn start(
     name: &str,
     via: Option<&str>,
     sink: &Path,
+    relay_sock: Option<&Path>,
 ) -> Result<Child> {
     let plugins = base.parent().and_then(Path::parent).ok_or(SINK)?;
     if !plugins
@@ -443,11 +466,14 @@ async fn start(
         .env("APULSE_PLAYBACK_DEVICE", "default")
         .env("APULSE_EXTERNAL_VOLUME", "0")
         // Bound decoded audio queued before uncork and after seeks.
-        .env("APULSE_MAX_TLENGTH_MS", "300")
+        .env("APULSE_MAX_TLENGTH_MS", "120")
         .env("APULSE_YIELD_PATH", base.join("unused-yield"))
         .env("JARVIS_ANDROID_SINK", sink)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(sock) = relay_sock {
+        cmd.env("JARVIS_ANDROID_RELAY_SOCK", sock);
+    }
     if let Some(dir) = ca_dir {
         cmd.env("SPOTIFY_SSL_CERT_DIR", &dir)
             .env("SSL_CERT_DIR", dir);
@@ -528,10 +554,14 @@ pub(super) async fn run(setup: &Setup, job: &Job) -> Result<Stage> {
     private_dir(&base)?;
     if matches!(job, Job::Remove(_)) {
         stop(&mut child).await?;
+        setup.android_pid.store(0, Ordering::Relaxed);
         fs::remove_dir_all(&base).map_err(|_| DISK)?;
         return Ok(Stage::Removed);
     }
     let sink = sink_for(&cwd)?;
+    let use_relay = setup.duck.load(Ordering::Relaxed)
+        && sink.file_name().and_then(|n| n.to_str()) == Some("aaudio-sink");
+    let sock = use_relay.then(|| base.join(RELAY_SOCK));
     private_dir(&base.join("data"))?;
     private_dir(&base.join("cache"))?;
     let old = active(&base);
@@ -564,24 +594,28 @@ pub(super) async fn run(setup: &Setup, job: &Job) -> Result<Stage> {
     }
     setup.say("Запускаю Soloist на Android");
     stop(&mut child).await?;
+    setup.android_pid.store(0, Ordering::Relaxed);
     let result = async {
         if let Some(Order { key, .. }) = order {
             set_key(&base.join(target), &base.join("data"), key).await?;
         }
-        let started = start(&base, &base.join(target), new_name, via.as_deref(), &sink).await?;
+        let started = start(&base, &base.join(target), new_name, via.as_deref(), &sink, sock.as_deref()).await?;
         if to.is_some() {
             atomic(&base.join("device-name"), new_name)?;
             atomic(&base.join("active"), target)?;
         }
+        setup.android_pid.store(started.id().unwrap_or(0), Ordering::Relaxed);
         *child = Some(started);
         Ok::<(), &'static str>(())
     }
     .await;
     if let Err(e) = result {
         if running && let Some(prev) = old {
-            *child = start(&base, &base.join(prev), &old_name, via.as_deref(), &sink)
+            *child = start(&base, &base.join(prev), &old_name, via.as_deref(), &sink, sock.as_deref())
                 .await
                 .ok();
+            let pid = child.as_ref().and_then(Child::id).unwrap_or(0);
+            setup.android_pid.store(pid, Ordering::Relaxed);
         }
         return Err(e);
     }
@@ -615,6 +649,19 @@ mod tests {
         fs::set_permissions(&mini, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(sink_for(&data).unwrap(), mini);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fits_checks_android_relay_socket_env() {
+        let sock = relay_sock();
+        assert_eq!(sock, home().join("pcm.sock"));
+        let var = format!("JARVIS_ANDROID_RELAY_SOCK={}\0", sock.display());
+        let with = format!("PATH=/system/bin\0{var}JARVIS_ANDROID_SINK=/data/aaudio-sink\0");
+        let without = "PATH=/system/bin\0JARVIS_ANDROID_SINK=/data/aaudio-sink\0";
+        assert!(fits(with.as_bytes(), true));
+        assert!(!fits(with.as_bytes(), false));
+        assert!(!fits(without.as_bytes(), true));
+        assert!(fits(without.as_bytes(), false));
     }
 
     fn package(body: &[u8]) -> Vec<u8> {
