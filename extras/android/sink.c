@@ -44,6 +44,7 @@ enum {
     SND_PCM_IOPLUG_HW_BUFFER_BYTES = 5,
     SND_PCM_IOPLUG_HW_PERIODS = 6,
 };
+#define SND_PCM_IOPLUG_FLAG_BOUNDARY_WA (1U << 2)
 #define SND_PCM_IOPLUG_VERSION ((1U << 16) | (0U << 8) | 2U)
 typedef struct snd_pcm_ioplug snd_pcm_ioplug_t;
 typedef struct snd_pcm_ioplug_callback {
@@ -113,7 +114,9 @@ static int start_stop(snd_pcm_ioplug_t *io) {
 }
 
 static snd_pcm_sframes_t position(snd_pcm_ioplug_t *io) {
-    return io->buffer_size ? (snd_pcm_sframes_t)(io->appl_ptr % io->buffer_size) : 0;
+    // A primed stream may write a whole buffer before the next poll. Modulo
+    // buffer_size would make that look like zero progress and stall ALSA.
+    return (snd_pcm_sframes_t)io->appl_ptr;
 }
 
 static snd_pcm_sframes_t transfer(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *areas,
@@ -195,6 +198,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(jarvis) {
     if (!out) return -ENOMEM;
     snd_pcm_ioplug_t *io = &out->io;
     io->version = SND_PCM_IOPLUG_VERSION;
+    io->flags = SND_PCM_IOPLUG_FLAG_BOUNDARY_WA;
     io->name = "YaJarvis Android";
     io->callback = &callbacks;
     io->private_data = out;

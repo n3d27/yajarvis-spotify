@@ -442,6 +442,8 @@ async fn start(
         .env("ALSA_PLUGIN_DIR", plugins)
         .env("APULSE_PLAYBACK_DEVICE", "default")
         .env("APULSE_EXTERNAL_VOLUME", "0")
+        // Bound decoded audio queued before uncork and after seeks.
+        .env("APULSE_MAX_TLENGTH_MS", "300")
         .env("APULSE_YIELD_PATH", base.join("unused-yield"))
         .env("JARVIS_ANDROID_SINK", sink)
         .stdout(Stdio::piped())
