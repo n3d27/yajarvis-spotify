@@ -72,6 +72,9 @@ pub const DEFAULT_SOLOIST_DIR: &str = "/data/opt/soloist";
 
 /// Папка Soloist из настроек плагина.
 pub fn soloist_dir(settings: &Map<String, Value>) -> String {
+    if crate::setup::android::managed() {
+        return crate::setup::android::home().to_string_lossy().into_owned();
+    }
     settings
         .get("soloist_dir")
         .and_then(Value::as_str)

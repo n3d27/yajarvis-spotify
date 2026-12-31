@@ -1,11 +1,13 @@
 //! Установка Soloist из мастера: скачать пакет, сверить контрольную сумму, запустить его установщик.
 //! Пакет сторонний (github.com/Horohi/soloist-station-lite), ставится только по кнопке человека.
 
+pub(crate) mod android;
+
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}};
 use std::time::Duration;
 
 const RELEASE: &str = "https://github.com/Horohi/soloist-station-lite/releases/latest/download";
@@ -41,7 +43,7 @@ sync
 : > "$player" || bad
 gunzip -c "$2" | tar -xOf - ./bin/soloist | while :; do
   was=$(wc -c < "$player")
-  dd bs=4k count=1000 >> "$player" 2>/dev/null || exit 1
+  dd bs=4k count=1000 conv=notrunc >> "$player" 2>/dev/null || exit 1
   sync
   [ "$(wc -c < "$player")" != "$was" ] || break
 done || bad
@@ -143,16 +145,38 @@ enum Job {
 #[derive(Clone)]
 pub struct Setup {
     env: Env,
+    child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
     stage: Arc<Mutex<Stage>>,
     /// Прокси для Soloist, когда он ходит через VPN.
     via: Arc<Mutex<Option<String>>>,
+    /// Передавать ли звук Soloist на Android через сокет плагина.
+    duck: Arc<AtomicBool>,
+    /// PID процесса Soloist, запущенного плагином на Android.
+    android_pid: Arc<AtomicU32>,
     /// Номер последней работы: результат новой не должен стереть таймер прежней.
     turn: Arc<AtomicU64>,
 }
 
 impl Setup {
     pub fn new(env: Env) -> Setup {
-        Setup { env, stage: Arc::new(Mutex::new(Stage::Idle)), via: Arc::default(), turn: Arc::default() }
+        Setup {
+            env,
+            child: Default::default(),
+            stage: Arc::new(Mutex::new(Stage::Idle)),
+            via: Arc::default(),
+            duck: Arc::new(AtomicBool::new(true)),
+            android_pid: Arc::new(AtomicU32::new(0)),
+            turn: Arc::default(),
+        }
+    }
+
+    pub fn set_duck(&self, on: bool) {
+        self.duck.store(on, Ordering::Relaxed);
+    }
+
+    pub fn android_pid(&self) -> Option<u32> {
+        let pid = self.android_pid.load(Ordering::Relaxed);
+        (pid != 0).then_some(pid)
     }
 
     pub fn stage(&self) -> Stage {
@@ -186,6 +210,7 @@ impl Setup {
     /// Soloist не запустился, потому что `nohup` получил его библиотеки: чинит `start.sh` и запускает.
     /// Так бывает на Станции Миди с GLIBC 2.30. Другие причины не трогает.
     pub fn mend(&self, dir: &Path) {
+        if android::enabled() { return; }
         let log = std::fs::read_to_string(&self.env.log).unwrap_or_default();
         let broken = log.lines().any(|l| l.starts_with("nohup:") && l.contains("GLIBC_") && l.contains("not found"));
         if broken && std::fs::read_to_string(dir.join("start.sh")).is_ok_and(|s| mended(&s).is_some()) {
@@ -199,15 +224,16 @@ impl Setup {
 
     /// Перезапускает Soloist его же `start.sh`, теперь с прокси.
     pub fn reroute(&self, dir: &Path) {
-        if dir.join("start.sh").is_file() {
+        if android::installed() || (!android::enabled() && dir.join("start.sh").is_file()) {
             self.spawn(Job::Reroute(dir.to_path_buf()));
         }
     }
 
     pub fn expiry(&self) -> Expiry {
+        let path = if android::enabled() { android::log() } else { self.env.log.clone() };
         let mut head = Vec::new();
         // Срок Soloist проверяет при запуске, это начало журнала.
-        let _ = std::fs::File::open(&self.env.log).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
+        let _ = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
         let head = String::from_utf8_lossy(&head);
         if head.contains("client expired") {
             Expiry::Over
@@ -229,15 +255,20 @@ impl Setup {
         let turn = self.turn.fetch_add(1, Ordering::Relaxed) + 1;
         let me = self.clone();
         tokio::spawn(async move {
-            let (said, result) = match &job {
+            let (said, result) = if android::enabled() {
+                ("настроен",android::run(&me,&job).await.map_err(|why| (why.to_owned(), String::new())))
+            } else {
+                let finished = match &job {
                 Job::Install(order) => ("установлен", me.run(order).await.map(|()| Stage::Done)),
                 Job::Rekey(order, script) => ("перезапущен с новым ключом", me.rekey(script, order).await.map(|()| Stage::Done)),
                 Job::Remove(script) => ("удалён", me.uninstall(script).await.map(|()| Stage::Removed)),
                 Job::Update(dir) => ("обновлён", me.upgrade(dir).await),
                 Job::Mend(dir) => ("запущен", me.repair(dir).await.map(|()| Stage::Done)),
                 Job::Reroute(dir) => ("перезапущен с новыми настройками", me.restart(dir).await.map(|()| Stage::Idle)),
+                };
+                let _ = std::fs::remove_dir_all(&me.env.work);
+                finished
             };
-            let _ = std::fs::remove_dir_all(&me.env.work);
             let stage = match result {
                 Ok(done) => {
                     if done == Stage::Newest {

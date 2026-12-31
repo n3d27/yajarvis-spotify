@@ -273,6 +273,11 @@ impl Soloist {
     }
 
     fn ctl_cmd(&self, args: &[&str]) -> tokio::process::Command {
+        if crate::setup::android::managed() {
+            let mut cmd = crate::setup::android::control();
+            cmd.args(["ctl", "-w", WS_ADDR]).args(args);
+            return cmd;
+        }
         let mut cmd = tokio::process::Command::new(self.dir.join("bin/soloist"));
         cmd.args(["ctl", "-w", WS_ADDR]).args(args).env("LD_LIBRARY_PATH", self.dir.join("lib64"));
         without_rseq(&mut cmd);
@@ -309,6 +314,9 @@ impl Soloist {
 
     /// Имя этой колонки как устройства Spotify, если его удалось найти в настройках Soloist.
     pub fn device_name(&self) -> Option<String> {
+        if crate::setup::android::installed() {
+            return Some(crate::setup::android::saved_name());
+        }
         device_name_from(&std::fs::read_to_string(self.dir.join("data/settings")).ok()?)
     }
 

@@ -729,6 +729,11 @@ fn key_form(csrf: &str, button: &str) -> String {
 
 fn soloist_step(o: &mut String, v: &View, csrf: &str) {
     let key_page = format!("<a href=\"{SOLOIST_KEY}\" target=_blank rel=noreferrer>developer.spotify.com/dashboard/soloist</a>");
+    if setup::android::enabled() && !setup::android::managed() {
+        o.push_str("<h2>Внешний Soloist</h2><p>На колонке уже есть отдельный плеер. Обновляйте его через его установщик. Плагин оставит его файлы и ключи без изменений.</p>");
+        if v.player == Player::Ready { o.push_str("<p>Плеер отвечает. Перейдите к шагу «Приложение».</p>"); }
+        return;
+    }
     match v.player {
         Player::Ready => {
             o.push_str("<h2>Плеер работает</h2><p class=lead>Soloist играет Spotify на самой колонке, а плагин им управляет.</p>");
@@ -758,6 +763,9 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
             update_form(o, v, csrf, "");
             o.push_str(&format!("<p class=lead>Если новой версии ещё нет, её должен выпустить автор пакета <a href=\"{SOLOIST_PACKAGE}\" target=_blank rel=noreferrer>soloist-station-lite</a>. Загляните сюда позже.</p>"));
         }
+        Player::Missing if setup::android::enabled() => {
+            android_step(o, v, csrf, &key_page);
+        }
         Player::Missing => {
             o.push_str("<h2>Поставьте плеер</h2><p class=lead>Soloist играет Spotify на самой колонке. Без него музыки не будет.</p>");
             failed(o, &v.stage);
@@ -771,6 +779,24 @@ fn soloist_step(o: &mut String, v: &View, csrf: &str) {
             ));
         }
     }
+}
+
+fn android_step(o: &mut String, v: &View, csrf: &str, key_page: &str) {
+    failed(o, &v.stage);
+    if v.soloist {
+        o.push_str("<h2>Плеер не отвечает</h2><p>Проверьте интернет на колонке и обновите Soloist.</p>");
+        update_form(o, v, csrf, "");
+        o.push_str(&key_form(csrf, "Поменять ключ"));
+        return;
+    }
+    o.push_str(&format!(r#"<h2>Soloist для Android</h2>
+<p class=lead>Музыку воспроизводит сама колонка через звуковой выход Джарвиса.</p>
+<ol class=steps><li>Откройте {key_page}<small>Войдите с подпиской Premium и создайте ключ.</small></li>
+<li>Введите ключ здесь<small>Откройте эту страницу только в своей доверенной сети. Ключ сохранит Soloist на колонке.</small></li></ol>
+<form method=post action="/soloist">{csrf}<label>Ключ Soloist<input name=key type=password autocomplete=off maxlength=200 required></label>
+<label>Имя колонки в Spotify<input name=name value="Джарвис" maxlength=40></label>
+<button type=submit>Установить Soloist</button></form>
+<details><summary>Что установится</summary><p>Плеер загружается с сервера Spotify, звуковые библиотеки из <a href="https://github.com/Horohi/soloist-station-lite/releases/tag/v1.6.4" target=_blank rel=noreferrer>Soloist Station Lite 1.6.4</a>. Нужны 80 МБ для установки и до 100 МБ для кэша. Плеер запускается вместе с плагином. Автозапуск Android и настройки Алисы останутся прежними.</p></details>"#));
 }
 
 fn app_step(o: &mut String, v: &View, csrf: &str) {
@@ -869,7 +895,9 @@ fn manage_step(o: &mut String, v: &View, csrf: &str) {
     let keys = v.links.is_some() || v.logged.is_some();
     if v.soloist || keys {
         o.push_str(&format!("<form method=post action=\"/remove\">{csrf}<h3>Удалить с колонки</h3><p class=lead>Отметьте, что убрать.</p>"));
-        if v.soloist {
+        if v.soloist && setup::android::enabled() {
+            o.push_str("<label class=check><input type=checkbox name=soloist value=1><span>Плеер Soloist<small>Будут удалены сам плеер, его ключ и кэш в папке плагина.</small></span></label>");
+        } else if v.soloist {
             o.push_str("<label class=check><input type=checkbox name=soloist value=1><span>Плеер Soloist<small>Музыка остановится, Spotify перестанет играть и у Джарвиса, и у Алисы. Освободится около 30 МБ. Чтобы вернуть, понадобится ключ Soloist.</small></span></label>");
         }
         if keys {
@@ -879,7 +907,7 @@ fn manage_step(o: &mut String, v: &View, csrf: &str) {
     } else {
         o.push_str("<p class=lead>Soloist, ключей и входа на колонке нет.</p>");
     }
-    o.push_str("<div class=card><h3>Удалить и сам плагин</h3><p>Сначала удалите Soloist здесь: вместе с плагином он не удаляется. Потом в панели Джарвиса откройте Настройки → Плагины → Spotify и внизу нажмите <kbd>Удалить</kbd>.</p></div>");
+    if !setup::android::enabled() { o.push_str("<div class=card><h3>Удалить и сам плагин</h3><p>Сначала удалите Soloist здесь: вместе с плагином он не удаляется. Потом в панели Джарвиса откройте Настройки → Плагины → Spotify и внизу нажмите <kbd>Удалить</kbd>.</p></div>"); }
     o.push_str(&format!("<div class=card><h3>Закрыть плагину доступ к аккаунту</h3><p>Доступ отзывают в самом Spotify: <a href=\"{APPS}\" target=_blank rel=noreferrer>spotify.com/account/apps</a>. Приложение можно удалить в <a href=\"{DASHBOARD}\" target=_blank rel=noreferrer>панели разработчика</a>.</p></div>"));
 }
 
@@ -1009,8 +1037,8 @@ impl Login {
             stage: self.setup.stage(),
             step,
             client_id: keys.client_id,
-            soloist: self.soloist_file("start.sh").is_file(),
-            version: setup::version(&self.soloist_file("")),
+            soloist: if setup::android::enabled() { setup::android::installed() } else { self.soloist_file("start.sh").is_file() },
+            version: if setup::android::enabled() { setup::android::version() } else { setup::version(&self.soloist_file("")) },
             expiry: self.setup.expiry(),
         };
         Response { status: 200, body: render(&v), cookie, location: None }
@@ -1208,10 +1236,19 @@ impl Login {
         self.setup.via(proxy);
     }
 
+    /// Пускать ли звук Soloist на Android через сокет плагина.
+    pub fn soloist_duck(&self, on: bool) {
+        self.setup.set_duck(on);
+    }
+
     /// Окружение запущенного Soloist. `None` — не запущен или прямо сейчас ставится и меняется.
     pub fn soloist_env(&self, proc: &std::path::Path) -> Option<Vec<u8>> {
         if self.soloist_changing() {
             return None;
+        }
+        if setup::android::managed() {
+            let pid = self.setup.android_pid()?;
+            return std::fs::read(proc.join(pid.to_string()).join("environ")).ok();
         }
         let pid = std::fs::read_to_string(self.soloist_file("data/soloist.pid")).ok()?;
         std::fs::read(proc.join(pid.trim()).join("environ")).ok()
@@ -1240,7 +1277,7 @@ impl Login {
             Ok(order) => {
                 // Уже стоит — второй раз качать незачем, меняем только ключ.
                 let script = self.soloist_file("start.sh");
-                if script.is_file() {
+                if setup::android::installed() || script.is_file() {
                     self.setup.change_key(order, script);
                 } else {
                     self.setup.start(order);
@@ -1253,7 +1290,7 @@ impl Login {
 
     /// Кнопка «Обновить Soloist».
     fn update(&self) -> Flash {
-        if !self.soloist_file("stop.sh").is_file() || !self.soloist_file("version").is_file() {
+        if !setup::android::installed() && (!self.soloist_file("stop.sh").is_file() || !self.soloist_file("version").is_file()) {
             return Flash::Err("Этот Soloist не умеет обновляться сам: обновите его тем же способом, каким ставили.".into());
         }
         self.setup.update(self.soloist_file(""));
@@ -1273,7 +1310,7 @@ impl Login {
             return Flash::Err("Soloist ещё ставится или меняется. Дождитесь конца и попробуйте снова.".into());
         }
         let script = self.soloist_file("uninstall.sh");
-        if on("soloist") && !script.is_file() {
+        if on("soloist") && !setup::android::installed() && !script.is_file() {
             return Flash::Err("У этого Soloist нет своего удаления: его ставили другим способом, тем же способом его и убирают.".into());
         }
         let mut flash = Flash::None;
