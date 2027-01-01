@@ -357,7 +357,7 @@ pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Res
             return Ok(Some(p));
         }
         let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
-        return Ok(crate::pick::song_called(query, &general, false));
+        return Ok(crate::pick::song_named_album(query, &general));
     }
     let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
     let found = pick(query, kind, &general);

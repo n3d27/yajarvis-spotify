@@ -2061,8 +2061,10 @@ async fn album_is_not_a_song_of_the_same_name() {
         let r = p.music("play", json!({"query": q})).await;
         assert_eq!(r["error"], format!("В Spotify не нашёл «{q}»."), "{r}");
     }
-    let r = p.music("play", json!({"query": "старый альбом"})).await;
-    assert_eq!(r["value"]["ID"], "spotify:track:old", "песня так называется: {r}");
+    for q in ["старый альбом", "песню Старый альбом", "Старый альбом Другие"] {
+        let r = p.music("play", json!({"query": q})).await;
+        assert_eq!(r["value"]["ID"], "spotify:track:old", "песня так называется: {r}");
+    }
     p.finish().await;
 }
 

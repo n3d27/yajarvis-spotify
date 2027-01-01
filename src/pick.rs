@@ -113,31 +113,71 @@ fn query_words(query: &str) -> Vec<String> {
     norm(query).split(' ').filter(|w| !w.is_empty() && !STOP_WORDS.contains(w)).map(str::to_string).collect()
 }
 
+const ALBUM: &[&str] = &["альбом", "альбома", "album"];
+/// Просят песню, а не альбом: «песню Старый альбом».
+const ONE_SONG: &[&str] = &["песню", "песня", "трек"];
+/// Слова вокруг названия: «весь альбом Ночь от Кино». Не в счёт, если в самом названии их нет.
+const AROUND: &[&str] = &["от", "by", "весь", "целиком", "полностью"];
+/// «Последний альбом Кино»: из найденных берём самый поздний.
+const LATEST: &[&str] = &["последний", "новый", "свежий", "latest", "new", "last"];
+
 /// «Альбом Группа крови», «Кино album»: что искать среди альбомов. Модель пишет это слово и по-английски.
 pub fn album_name(query: &str) -> Option<String> {
-    const ALBUM: &[&str] = &["альбом", "альбома", "album"];
     let said = norm(query);
     let (album, rest): (Vec<&str>, Vec<&str>) = said.split(' ').partition(|w| ALBUM.contains(w));
-    (!album.is_empty() && rest.iter().any(|w| !w.is_empty())).then(|| rest.join(" "))
+    let song = rest.iter().any(|w| ONE_SONG.contains(w));
+    (!album.is_empty() && !song && rest.iter().any(|w| !w.is_empty())).then(|| rest.join(" "))
 }
 
-/// Альбом, который назвали: «Моргенштерна Легендарная пыль». Исполнитель в счёт не идёт: иначе вместо альбома, которого нет,
+/// Слово об исполнителе, пусть и в другом падеже: «Моргенштерна».
+fn of_artist(word: &String, artists: &str) -> bool {
+    score(std::slice::from_ref(word), artists) > 0.0 || names_artist(word, artists)
+}
+
+/// Исполнитель назван целиком, но пишется иначе: «Леди Гага», «Арктик Манкис», «Рамштайн». Его уже нашёл Spotify,
+/// поэтому прощаем больше, чем в обычном поиске.
+fn is_artist(words: &[String], artists: &str) -> bool {
+    let (said, name) = (sound(&words.join(" ")), sound(&norm(artists)));
+    names_whole_artist(words, artists) || (said.chars().count() >= 8 && distance(&said, &name) <= 2)
+}
+
+/// Альбом, который назвали: «Моргенштерна Легендарная пыль». Одного исполнителя мало: иначе вместо альбома, которого нет,
 /// включался бы другой его альбом. Назвали только исполнителя — подойдёт любой.
 pub fn album(name: &str, search: &Value) -> Option<Pick> {
     let words = query_words(name);
-    if words.is_empty() {
-        return None;
-    }
-    let albums = search.pointer("/albums/items")?.as_array()?;
-    let asked = |a: &&Value| {
-        let artists = artist_names(a);
-        let title: Vec<String> = words.iter().filter(|w| score(std::slice::from_ref(w), &artists) == 0.0 && !names_artist(w, &artists)).cloned().collect();
-        !s(a, "/uri").is_empty() && (title.is_empty() || score(&title, s(a, "/name")) >= ACCEPT_SCORE)
+    let fits = |a: &&Value| {
+        let (title, artists) = (s(a, "/name"), artist_names(a));
+        let in_title = |w: &String| score(std::slice::from_ref(w), title) > 0.0;
+        let idle = |w: &String| [AROUND, LATEST, ARTIST_WORDS].iter().any(|list| list.contains(&w.as_str()));
+        let words: Vec<String> = words.iter().filter(|w| !idle(w) || in_title(w)).cloned().collect();
+        let named: Vec<String> = words.iter().filter(|w| !of_artist(w, &artists)).cloned().collect();
+        // «На» и «в» есть в половине названий. Другое дело альбом «AM», который так и называется.
+        let heard = named.iter().any(|w| in_title(w) && (w.chars().count() >= 3 || norm(title) == *w));
+        !s(a, "/uri").is_empty()
+            && !words.is_empty()
+            && (named.is_empty()
+                || is_artist(&words, &artists)
+                || score(&named, title) >= ACCEPT_SCORE
+                || (heard && score(&words, &format!("{title} {artists}")) >= ACCEPT_SCORE))
     };
-    // «Кино Кино»: альбом с тем же именем, что у группы, лучше другого.
-    let found = || albums.iter().filter(asked);
-    let a = found().find(|a| score(&words, s(a, "/name")) > 0.0).or_else(|| found().next())?;
+    let found: Vec<&Value> = search.pointer("/albums/items")?.as_array()?.iter().filter(fits).collect();
+    let titled = || found.iter().find(|a| score(&words, s(a, "/name")) > 0.0).or(found.first());
+    let latest = || found.iter().filter(|a| s(a, "/album_type") != "single").max_by_key(|a| s(a, "/release_date"));
+    let a = if words.iter().any(|w| LATEST.contains(&w.as_str())) { latest().or_else(titled) } else { titled() }?;
     Some(Pick { uri: s(a, "/uri").to_string(), label: format!("{} — {}", artist_names(a), s(a, "/name")) })
+}
+
+/// Песня, у которой «альбом» в самом названии: «Старый альбом», «Дембельский альбом Солдаты».
+pub fn song_named_album(query: &str, search: &Value) -> Option<Pick> {
+    let words = query_words(query);
+    let asked = |t: &&Value| {
+        let (title, artists) = (s(t, "/name"), artist_names(t));
+        !s(t, "/uri").is_empty()
+            && norm(title).split(' ').any(|w| ALBUM.contains(&w))
+            && words.iter().all(|w| AROUND.contains(&w.as_str()) || score(std::slice::from_ref(w), title) > 0.0 || of_artist(w, &artists))
+    };
+    let t = search.pointer("/tracks/items")?.as_array()?.iter().find(asked)?;
+    Some(Pick { uri: s(t, "/uri").to_string(), label: format!("{} — {}", artist_names(t), s(t, "/name")) })
 }
 
 fn word_hit(word: &str, hay: &str) -> bool {
@@ -458,21 +498,57 @@ mod tests {
         assert_eq!(own("мои треки", &[serde_json::json!({"Title": "Мои треки Shazam"})]).map(|p| s(p, "/Title")), Some("Мои треки Shazam"));
     }
 
+    /// Ответ Spotify на поиск альбомов: исполнитель, название, год.
+    fn albums(list: &[(&str, &str, &str)]) -> Value {
+        let items: Vec<Value> = list.iter().map(|(artist, name, year)| {
+            serde_json::json!({"uri": format!("spotify:album:{name}"), "name": name, "artists": [{"name": artist}], "release_date": year, "album_type": if *name == "Сингл" { "single" } else { "album" }})
+        }).collect();
+        serde_json::json!({"albums": {"items": items}})
+    }
+
     /// Живая проверка 02.01: «альбом Моргенштерна Червячки». Такого нет, и другой его альбом вместо него не нужен.
     #[test]
     fn missing_album_is_not_replaced_by_another_one() {
-        let albums: Vec<Value> = [("ЛЕГЕНДАРНАЯ ПЫЛЬ", "MORGENSHTERN"), ("Thriller", "Michael Jackson"), ("Группа крови", "Кино"), ("Кино", "Кино")]
-            .iter().map(|(name, artist)| serde_json::json!({"uri": format!("spotify:album:{name}"), "name": name, "artists": [{"name": artist}]})).collect();
-        let search = serde_json::json!({"albums": {"items": albums}});
-        let named = |q: &str| album(q, &search).map(|p| p.label);
-        for missing in ["моргенштерна червячки", "michael jackson червячки", "кино червячки", "червячки"] {
-            assert_eq!(named(missing), None, "{missing}");
+        let search = albums(&[("MORGENSHTERN", "ЛЕГЕНДАРНАЯ ПЫЛЬ", "2020"), ("Michael Jackson", "Thriller", "1982"), ("Кино", "На заре", "1990"), ("Кино", "Ночь", "1986"), ("Lady Gaga", "MAYHEM", "2025")]);
+        for missing in ["моргенштерна червячки", "morgenshtern червячки", "michael jackson червячки", "кино червячки", "кино на луне", "весь альбом червячки от кино", "леди гага червячки", "червячки"] {
+            assert_eq!(album(missing, &search), None, "{missing}");
         }
-        assert_eq!(named("моргенштерна легендарная пыль").as_deref(), Some("MORGENSHTERN — ЛЕГЕНДАРНАЯ ПЫЛЬ"));
-        assert_eq!(named("michael jackson thriller").as_deref(), Some("Michael Jackson — Thriller"));
-        assert_eq!(named("группа крови").as_deref(), Some("Кино — Группа крови"));
-        assert_eq!(named("моргенштерна").as_deref(), Some("MORGENSHTERN — ЛЕГЕНДАРНАЯ ПЫЛЬ"), "любой его альбом");
-        assert_eq!(named("кино").as_deref(), Some("Кино — Кино"));
+    }
+
+    /// А те, что есть, находятся и с лишним словом, и с именем, написанным по-русски.
+    #[test]
+    fn existing_album_is_found_however_it_is_asked() {
+        for (said, artist, title) in [
+            ("моргенштерна легендарная пыль", "MORGENSHTERN", "ЛЕГЕНДАРНАЯ ПЫЛЬ"), ("michael jackson thriller", "Michael Jackson", "Thriller"),
+            ("thriller by michael jackson", "Michael Jackson", "Thriller"), ("группа крови", "Кино", "Группа крови"), ("группа крови группы кино", "Кино", "Группа крови"),
+            ("ночь от кино", "Кино", "Ночь"), ("весь ночь кино", "Кино", "Ночь"), ("кино ночь целиком", "Кино", "Ночь"),
+            ("леди гага mayhem", "Lady Gaga", "MAYHEM"), ("дафт панк discovery", "Daft Punk", "Discovery"), ("арктик манкис am", "Arctic Monkeys", "AM"),
+            ("депеш мод violator", "Depeche Mode", "Violator"), ("пост мэлоун austin", "Post Malone", "AUSTIN"),
+            // Назвали только исполнителя.
+            ("моргенштерна", "MORGENSHTERN", "ЛЕГЕНДАРНАЯ ПЫЛЬ"), ("леди гага", "Lady Gaga", "MAYHEM"), ("билли айлиш", "Billie Eilish", "HIT ME HARD AND SOFT"),
+            ("дафт панк", "Daft Punk", "Discovery"), ("арктик манкис", "Arctic Monkeys", "AM"), ("рамштайн", "Rammstein", "Mutter"),
+            ("певицы земфира", "Zemfira", "Вендетта"), ("группа сплин", "Сплин", "Гранатовый альбом"),
+        ] {
+            let found = album(said, &albums(&[(artist, title, "2000")]));
+            assert_eq!(found.map(|p| p.label), Some(format!("{artist} — {title}")), "{said}");
+        }
+        let kino = albums(&[("Кино", "Группа крови", "1988-01-01"), ("Кино", "Сингл", "2022-05-01"), ("Кино", "Кино", "1990-12-01"), ("Кино", "Ночь", "1986")]);
+        let named = |q: &str| album(q, &kino).map(|p| p.uri);
+        assert_eq!(named("кино").as_deref(), Some("spotify:album:Кино"), "тёзка группы");
+        assert_eq!(named("последний кино").as_deref(), Some("spotify:album:Кино"), "самый поздний, но не сингл");
+        assert_eq!(named("новый ночь кино").as_deref(), Some("spotify:album:Ночь"));
+    }
+
+    #[test]
+    fn song_may_be_called_an_album() {
+        let search = found(&[("Небо", "Другие"), ("Дембельский альбом", "Солдаты")]);
+        for asked in ["дембельский альбом", "дембельский альбом солдаты", "дембельский альбом группы солдаты"] {
+            assert_eq!(song_named_album(asked, &search).map(|p| p.uri).as_deref(), Some("spotify:track:Дембельский альбом"), "{asked}");
+        }
+        for other in ["альбом небо", "альбом солдаты небо", "гранатовый альбом"] {
+            assert_eq!(song_named_album(other, &search), None, "{other}");
+        }
+        assert_eq!((album_name("песню старый альбом"), album_name("кино album")), (None, Some("кино".to_string())));
     }
 
     fn found(names: &[(&str, &str)]) -> Value {

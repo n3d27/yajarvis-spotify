@@ -1459,7 +1459,7 @@ enum Done {
 /// Как часто смотреть, не пора ли погасить или зажечь кольцо.
 const LIGHT_EVERY: Duration = Duration::from_secs(5);
 /// За столько мост читает просьбу: он смотрит в файл двадцать раз в секунду.
-const LIGHT_NEXT: Duration = Duration::from_millis(200);
+const LIGHT_NEXT: Duration = Duration::from_millis(100);
 
 /// Следит, чтобы свет в такт музыке горел, когда просят настройки. `zone` — часовой пояс из YaJarvis.
 async fn mind_light(state: Arc<Mutex<Shared>>, root: String, zone: String, set: Arc<tokio::sync::Notify>) {
@@ -1661,9 +1661,9 @@ async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
     }
 }
 
-/// Плагин удаляют: зажигает свет, который погасил он.
+/// Плагин удаляют: зажигает свет, который погасил он. Мост молчит — долго не ждём: время нужно и `release_soloist`.
 async fn release_light(dir: &Path) {
-    for _ in 0..10 {
+    for _ in 0..6 {
         if !light::give_back(dir, Path::new(DATA_DIR)) {
             return;
         }
@@ -1863,7 +1863,9 @@ impl Plugin for SpotifyPlugin {
                 }
                 // Ядро ждёт уборки 6 секунд.
                 "uninstall" => {
-                    tokio::join!(release_soloist(&sh.ctx.dir, &root, &login), release_light(&sh.ctx.dir));
+                    // Сначала свет: при перезапуске Soloist мост лежит несколько секунд и просьбу не прочтёт.
+                    release_light(&sh.ctx.dir).await;
+                    release_soloist(&sh.ctx.dir, &root, &login).await;
                     Ok(Value::Null)
                 }
                 _ => Ok(Value::Null),
