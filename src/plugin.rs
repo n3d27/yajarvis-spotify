@@ -105,6 +105,7 @@ const WHICH_PLAYLIST: &str = "Какой плейлист включить в Sp
 const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
 const RESUME_TOOL: &str = "spotify_resume";
+const ALBUM_TOOL: &str = "spotify_album";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
 /// Прошлая просьба заняла всё время, которое ядро ждёт инструмент.
 const BUSY: &str = "Spotify ещё включает прошлую просьбу. Повторите через несколько секунд.";
@@ -1396,8 +1397,15 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
     let mut proxy: Option<Proxy> = None;
     let mut sound: Option<[tokio::task::JoinHandle<()>; 2]> = None;
     let mut tries = 0;
+    // Для какой версии Soloist уже проверено, умеет ли мост не трогать кнопки.
+    let mut checked = None;
     loop {
         let sh = state.lock().unwrap().clone();
+        let version = std::fs::read(sh.ctx.dir.join("version")).ok();
+        if version != checked {
+            checked = version;
+            crate::buttons::leave_to_jarvis(&sh.ctx.dir);
+        }
         let way = road.borrow_and_update().clone();
         let vpn = matches!(way, Some(Route::Vpn { .. }));
         let env = login.soloist_env(&proc);
@@ -1406,10 +1414,10 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         if proxy.is_none() && (vpn || crate::proxy::saved(&file).is_some_and(|url| uses(&url))) {
             proxy = Proxy::open(&file, net::road()).await.inspect_err(|e| eprintln!("spotify-плагин: прокси для Soloist не открылся: {e}")).ok();
         }
-        let mut right = true;
+        let mut right = !crate::buttons::unread(&sh.ctx.dir);
         if let Some(r) = &proxy {
             login.soloist_via(vpn.then(|| r.url.clone()));
-            right = !vpn || uses(&r.url);
+            right &= !vpn || uses(&r.url);
         }
         // Soloist ещё играет в петлю, а забирать звук оттуда уже некому: музыки не слышно, ждать её конца незачем.
         let mut unheard = false;
@@ -1648,7 +1656,7 @@ async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
     let env = login.soloist_env(&PathBuf::from(format!("{root}/proc"))).unwrap_or_default();
     let looped = relay::arrange(dir, root, false) == Some(false) && !relay::fits(&env, false);
     let proxied = crate::proxy::saved(&PathBuf::from(DATA_DIR).join(PROXY_FILE)).is_some_and(|url| relay::has_var(&env, &format!("ALL_PROXY={url}")));
-    if looped || proxied {
+    if crate::buttons::give_back(dir) | looped | proxied {
         login.soloist_via(None);
         login.restart_soloist();
         // Не успеет — `start.sh` закончит и без плагина: у него своя группа процессов.
@@ -1824,7 +1832,27 @@ impl Plugin for SpotifyPlugin {
                     let act = tokio::time::timeout(LIBRARY_BUDGET, login.card_action(&action, url.as_deref())).await;
                     Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
-                "music" => Ok(sh.music(&params).await),
+                "music" => {
+                    let r = sh.music(&params).await;
+                    // «Перемотай на минуту» — просьба закончена, а ядро слушает дальше. Если разговора нет, вызов ни на что не влияет.
+                    if matches!(params["op"].as_str(), Some("seek" | "next" | "prev" | "repeat" | "like")) && r["error"].is_null() {
+                        Self::close_dialog(core);
+                    }
+                    Ok(r)
+                }
+                "tool" if params["name"] == ALBUM_TOOL => {
+                    let album = params["arguments"]["album"].as_str().unwrap_or("").trim();
+                    if album.is_empty() {
+                        return Ok("Какой альбом включить?".into());
+                    }
+                    let ask = json!({"op": "play", "args": {"query": format!("альбом {album}")}});
+                    let Ok(r) = tokio::time::timeout(TOOL_BUDGET, sh.music(&ask)).await else { return Ok(BUSY.into()) };
+                    if let Some(e) = r["error"].as_str() {
+                        return Ok(e.into());
+                    }
+                    Self::close_dialog(core);
+                    Ok(format!("Включаю альбом {}.", r["value"]["Title"].as_str().unwrap_or(album)).into())
+                }
                 "tool" if params["name"] == PLAYLISTS_TOOL => {
                     match tokio::time::timeout(TOOL_BUDGET, sh.library(false)).await {
                         Ok(library) => library.map(|v| library::told(&v).into()),
@@ -1899,9 +1927,21 @@ impl Plugin for SpotifyPlugin {
             "name": RESUME_TOOL,
             "description": "Включить Spotify, когда просят просто «включи спотифай», «запусти Spotify», «вруби мой спотифай», «через спотифай» \
                 и не говорят, что именно включить: продолжит то, что стояло на паузе. Вызывай его вместо play_music и не подставляй туда «музыка». \
-                Если назвали музыку, песню, исполнителя, альбом, плейлист, лайки или рекомендации — это play_music. \
+                Если назвали музыку, песню, исполнителя, плейлист, лайки или рекомендации — это play_music, а альбом — spotify_album. \
                 Ответь одним-двумя словами: разговор после этого закончится.",
             "parameters": {"type": "object", "properties": {}}
+        }), json!({
+            "type": "function",
+            "name": ALBUM_TOOL,
+            "description": "Включить альбом в Spotify: «включи альбом Последний герой», «последний альбом Кино», «весь альбом Ночь». \
+                Вызывай его вместо play_music каждый раз, когда сказали «альбом»: play_music включит песню с тем же названием. \
+                Не вызывай, если назвали другой музыкальный сервис. Ответь одним-двумя словами: разговор после этого закончится.",
+            "parameters": {
+                "type": "object",
+                "properties": {"album": {"type": "string", "description": "исполнитель и название альбома, например «Кино Последний герой»; \
+                    если название не сказали — только исполнитель, для последнего альбома — «последний Кино»"}},
+                "required": ["album"]
+            }
         })]
     }
 

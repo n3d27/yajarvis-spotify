@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 2);
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
 
     write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
     let mut reply = read_frame(&mut stdout).await.unwrap();
@@ -471,7 +471,7 @@ async fn music_is_started_only_by_the_core_tool() {
     let mut p = harness::start("tools", None).await;
     let tools = p.tools.as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["spotify_playlists", "spotify_shuffle", "spotify_resume"]);
+    assert_eq!(names, ["spotify_playlists", "spotify_shuffle", "spotify_resume", "spotify_album"]);
     // Ядро молча отбрасывает инструменты другой формы.
     assert!(tools.iter().all(|t| t["type"] == "function" && t["parameters"].is_object()));
     let told = p.call("tool", json!({"name": "spotify_playlists", "arguments": {}})).await;
@@ -2070,6 +2070,63 @@ async fn album_is_not_a_song_of_the_same_name() {
         let r = p.music("play", json!({"query": q})).await;
         assert_eq!(r["value"]["ID"], "spotify:track:old", "песня так называется: {r}");
     }
+    p.finish().await;
+}
+
+/// Живая проверка 02.01: «включи альбом Последний герой» модель передала в `play_music` без слова «альбом», и заиграла песня.
+#[tokio::test(flavor = "current_thread")]
+async fn album_tool_plays_an_album_and_ends_the_conversation() {
+    let mut p = fake_spotify::plug("albumtool", false).await;
+    let album = |name: &str| json!({"name": "spotify_album", "arguments": {"album": name}});
+    assert_eq!(p.call("tool", album("Кино Группа крови")).await, "Включаю альбом Кино — Группа крови.");
+    assert_eq!(wait_plays(&p, 1).await, ["spotify:album:blood"]);
+    p.listen(300).await;
+    assert_eq!(p.told.pop().unwrap(), ("dialog.close".to_string(), json!({"now": false})));
+    let closed = p.told.iter().filter(|(m, _)| m == "dialog.close").count();
+    assert_eq!(p.call("tool", album("Небо")).await, "В Spotify не нашёл «альбом Небо».");
+    p.listen(300).await;
+    assert_eq!(p.told.iter().filter(|(m, _)| m == "dialog.close").count(), closed, "не нашли — человек скажет другой");
+    assert_eq!(plays(&p).len(), 1);
+    p.finish().await;
+}
+
+/// Живая проверка 02.01: после «перемотай на две минуты» Джарвис ещё восемь секунд слушал.
+#[tokio::test(flavor = "current_thread")]
+async fn seek_ends_the_conversation_and_pause_does_not() {
+    let mut p = harness::start("seekclose", None).await;
+    p.playing();
+    p.music("state", json!(null)).await;
+    p.music("pause", json!(null)).await;
+    p.listen(300).await;
+    let closed = |p: &harness::Plug| p.told.iter().filter(|(m, _)| m == "dialog.close").count();
+    assert_eq!(closed(&p), 0, "паузу ставит и само ядро, пока слушает");
+    p.music("seek", json!({"delta": 120})).await;
+    p.listen(300).await;
+    assert_eq!(closed(&p), 1);
+    p.finish().await;
+}
+
+/// Живая проверка 02.01, Soloist 1.6.5: на касание паузу ставит Джарвис, а мост Soloist тут же её снимает.
+#[tokio::test(flavor = "current_thread")]
+async fn bridge_leaves_the_buttons_to_jarvis() {
+    let mut p = harness::start_with("buttons", None, json!({"pause": true})).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    // VPN у Soloist уже есть: свой повод для перезапуска у кнопок должен остаться.
+    p.route = vpn::Vpn::start("127.0.0.1:9".into()).await.route();
+    p.now("{}", "paused", 1000);
+    p.listen(5000).await;
+    let conf = p.solo.join("spotify_api.conf");
+    assert_eq!((p.starts().len(), conf.exists()), (1, false), "старый мост настройки не знает");
+    std::fs::write(p.solo.join("bin/soloist-bridge"), "HARDWARE_BUTTONS=").unwrap();
+    std::fs::write(p.solo.join("version"), "v1.6.5\n").unwrap();
+    p.listen(5000).await;
+    assert!(std::fs::read_to_string(&conf).unwrap().contains("HARDWARE_BUTTONS=\"off\""));
+    assert_eq!(p.starts().len(), 2, "мост читает настройку только при запуске");
+    p.listen(5000).await;
+    assert_eq!(p.starts().len(), 2);
+    p.call("uninstall", json!(null)).await;
+    assert!(!conf.exists());
+    assert_eq!(p.starts().len(), 3);
     p.finish().await;
 }
 
