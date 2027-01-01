@@ -1,6 +1,7 @@
 pub mod events;
 pub mod keys;
 pub mod library;
+pub mod light;
 pub mod login;
 pub mod music;
 pub mod net;

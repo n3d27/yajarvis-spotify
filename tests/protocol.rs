@@ -512,6 +512,8 @@ async fn assistant_can_shuffle_what_is_playing() {
     let ask = |on: bool| json!({"name": "spotify_shuffle", "arguments": {"on": on}});
     assert_eq!(p.call("tool", ask(true)).await, "Spotify сейчас ничего не играет.");
     p.playing();
+    // Ответ «ничего не играет» плагин помнит полторы секунды.
+    ms(1600).await;
     // Ядро ставит музыку на паузу, пока слушает просьбу.
     p.music("pause", json!(null)).await;
     p.wait_log(1).await;
@@ -1485,9 +1487,13 @@ fn settings_json_is_valid_manifest() {
     // `music.pcm`: через него идёт звук, и им же плагин сообщает ядру «играет Spotify».
     assert_eq!(m["permissions"], json!(["music.pcm", "dialog", "network"]));
     assert_eq!(m["provides"], serde_json::json!(["music", "commands", "tools", "events"]));
-    // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь один переключатель, и по умолчанию он выключен.
-    let settings = m["settings"].as_array().unwrap();
-    assert_eq!((settings.len(), &settings[0]["key"], &settings[0]["type"], &settings[0]["default"]), (1, &json!("pause"), &json!("bool"), &json!(false)));
+    // Вход и ключи — в мастере, который открывает кнопка карточки. Здесь звук и свет, и по умолчанию всё как обычно.
+    let settings: Vec<_> = m["settings"].as_array().unwrap().iter().map(|s| json!([s["key"], s["type"], s["default"]])).collect();
+    assert_eq!(settings, [json!(["pause", "bool", false]), json!(["light", "select", "Всегда"]), json!(["light_from", "text", "08:00"]), json!(["light_to", "text", "23:00"])]);
+    // Варианты в настройках — те же, что понимает код.
+    let light = &m["settings"][1]["options"];
+    let parsed: Vec<_> = light.as_array().unwrap().iter().map(|o| spotify_core::light::Light::parse(json!({"light": o}).as_object().unwrap())).collect();
+    assert_eq!(parsed, [spotify_core::light::Light::Always, spotify_core::light::Light::Day(480, 1380), spotify_core::light::Light::Never]);
     let actions: Vec<&str> = m["actions"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     assert_eq!(actions, ["login", "status", "logout"]);
     assert_eq!(m["version"], env!("CARGO_PKG_VERSION"));
@@ -2107,6 +2113,22 @@ async fn soloist_is_not_restarted_before_the_road_is_known() {
     p.finish().await;
 }
 
+/// Ночью кольцо моргало под Spotify и мешало спать. Настройка гасит его штатным выключателем моста Soloist.
+#[tokio::test(flavor = "current_thread")]
+async fn ring_goes_dark_when_asked() {
+    let mut p = harness::start("light", None).await;
+    let led = p.solo.join("data/requests/led");
+    std::fs::create_dir_all(led.parent().unwrap()).unwrap();
+    p.listen(6000).await;
+    assert!(!led.exists(), "по умолчанию свет не трогаем");
+    let mut dark = p.settings.clone();
+    dark["light"] = json!("Никогда");
+    p.call("configure", dark).await;
+    p.listen(6000).await;
+    assert_eq!(std::fs::read_to_string(&led).unwrap(), "off\n");
+    p.finish().await;
+}
+
 /// Issue 13, Станция Миди: пакет Soloist 1.6.3 включает там `SOLOIST_DMIX_FIX`, а с ней наша петля не открывается
 /// («File descriptor in bad state»), и вместо музыки тишина. Диагностику звука люди тоже включают сами.
 #[tokio::test(flavor = "current_thread")]
@@ -2221,6 +2243,7 @@ async fn resume_does_not_wait_for_a_shared_speaker() {
 }
 
 /// Звук Soloist и `aplay` для тестов громкости: 20 мс отсчётов 0x1010 каждые 20 мс, пока музыка не выключена.
+/// Плагин закрыл вход, и скрипт выходит сам: иначе он крутился бы и после тестов.
 struct Tone(std::path::PathBuf);
 
 impl Tone {
@@ -2228,7 +2251,7 @@ impl Tone {
         let dir = std::env::temp_dir().join(format!("spotify-tone-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("capture.sh"), "head -c 3840 /dev/zero | tr '\\0' '\\20' > \"$0.pcm\"\n\
-            while :; do if [ -e \"$0.off\" ]; then head -c 3840 /dev/zero; else cat \"$0.pcm\"; fi; sleep 0.02; done\n").unwrap();
+            while :; do if [ -e \"$0.off\" ]; then head -c 3840 /dev/zero; else cat \"$0.pcm\"; fi || exit; sleep 0.02; done\n").unwrap();
         std::fs::write(dir.join("aplay.sh"), "cat > /dev/null\n").unwrap();
         Tone(dir)
     }
@@ -2347,7 +2370,7 @@ async fn player_leaves_the_mixer_when_the_plugin_is_killed() {
     let dir = std::env::temp_dir().join(format!("spotify-killed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (capture, aplay) = (dir.join("capture.sh"), dir.join("aplay.sh"));
-    std::fs::write(&capture, "while :; do head -c 3840 /dev/zero | tr '\\0' '\\20'; sleep 0.02; done\n").unwrap();
+    std::fs::write(&capture, "while :; do head -c 3840 /dev/zero | tr '\\0' '\\20' || exit; sleep 0.02; done\n").unwrap();
     std::fs::write(&aplay, "trap : INT\necho > \"$0.plays\"\ncat > /dev/null\necho > \"$0.left\"\n").unwrap();
     let env = [("JARVIS_SPOTIFY_CAPTURE", format!("sh {}", capture.display())), ("JARVIS_SPOTIFY_APLAY", format!("sh {}", aplay.display()))];
     let mut p = harness::start_env("killed", None, json!({}), &env).await;

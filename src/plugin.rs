@@ -3,6 +3,7 @@
 use crate::events::Events;
 use crate::keys::{self, Keys};
 use crate::library::{self, Api, LIKED_ID};
+use crate::light::{self, Light};
 use crate::login::{self, Login, OnChange, Player};
 use crate::music::{self, Control, Phrase, Req, View, Want};
 use crate::net::{self, Route};
@@ -158,6 +159,8 @@ struct Ctx {
     dir: PathBuf,
     /// Приглушать музыку под голосом, а не ставить на паузу: звук Soloist идёт через плагин.
     duck: bool,
+    /// Когда кольцу гореть в такт музыке.
+    light: Light,
 }
 
 impl Ctx {
@@ -167,7 +170,7 @@ impl Ctx {
         let (keys, _) = Keys::resolve_full(settings, Path::new(&dir), Path::new(DATA_DIR));
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
         let duck = !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
-        Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck }
+        Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck, light: Light::parse(settings) }
     }
 
     /// Ответ, если Soloist не может играть: вышел из Spotify или не отвечает.
@@ -1446,6 +1449,19 @@ enum Done {
     Value(Value),
 }
 
+/// Как часто смотреть, не пора ли погасить или зажечь кольцо.
+const LIGHT_EVERY: Duration = Duration::from_secs(5);
+
+/// Следит, чтобы свет в такт музыке горел, когда просят настройки. `zone` — часовой пояс из YaJarvis.
+async fn mind_light(state: Arc<Mutex<Shared>>, root: String, zone: String) {
+    loop {
+        let ctx = state.lock().unwrap().ctx.clone();
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64);
+        ctx.light.keep(&ctx.dir, Path::new(DATA_DIR), &root, light::local(&zone, utc));
+        tokio::time::sleep(LIGHT_EVERY).await;
+    }
+}
+
 /// Исполнитель очереди команд Soloist: по одной, по порядку, затем опрос состояния.
 fn spawn_queue(
     cache: Arc<Cache>,
@@ -1629,7 +1645,8 @@ async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
 
 impl SpotifyPlugin {
     /// `core` — связь с ядром; без неё плагин только отвечает.
-    pub fn new(settings: &Map<String, Value>, core: Option<HostLink>) -> Self {
+    /// `zone` — часовой пояс колонки.
+    pub fn new(settings: &Map<String, Value>, core: Option<HostLink>, zone: &str) -> Self {
         let cache = Arc::new(Cache::default());
         let pausing = Arc::new(Mutex::new(None));
         // Другой адрес и другая папка бывают только в тестах.
@@ -1658,6 +1675,7 @@ impl SpotifyPlugin {
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
             tokio::spawn(net::follow(core.clone()));
+            tokio::spawn(mind_light(state.clone(), root.to_string(), zone.to_string()));
         }
         let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core)));
         let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, root: root.to_string() };
@@ -1883,7 +1901,7 @@ mod tests {
         for (k, v) in [("soloist_dir", "/nonexistent-soloist"), ("client_id", "id"), ("client_secret", "secret"), ("refresh_token", "token")] {
             settings.insert(k.into(), v.into());
         }
-        let p = SpotifyPlugin::new(&settings, None);
+        let p = SpotifyPlugin::new(&settings, None, "");
         let sh = p.shared();
         assert!(sh.ctx.keys.has_user());
         let rows = json!([{"ID": "spotify:playlist:p1", "Title": "В дорогу", "Count": "12"}]);
@@ -1898,7 +1916,7 @@ mod tests {
     async fn another_login_starts_with_an_empty_library() {
         let mut settings = Map::new();
         settings.insert("soloist_dir".into(), "/nonexistent-soloist".into());
-        let p = SpotifyPlugin::new(&settings, None);
+        let p = SpotifyPlugin::new(&settings, None, "");
         let old = p.shared();
         old.shelf.lock().unwrap().set_library(json!({"playlists": [], "error": ""}));
         old.shelf.lock().unwrap().set_liked(vec![json!({"ID": "spotify:track:a"})]);

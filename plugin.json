@@ -29,6 +29,30 @@
       "type": "bool",
       "default": false,
       "hint": "Обычно Spotify играет тише, пока говорит Джарвис или Алиса, а громкость музыки задаёт ползунок «Громкость музыки» в настройках звука. С паузой Spotify займёт динамик целиком и не пойдёт на Bluetooth-колонку. На Станции Мини 1 всегда пауза."
+    },
+    {
+      "key": "light",
+      "label": "Свет в такт музыке",
+      "type": "select",
+      "options": ["Всегда", "Только днём", "Никогда"],
+      "default": "Всегда",
+      "hint": "Огоньки на кольце, пока играет Spotify. На Станции Миди и Лайт 2 кольцо ведёт сам YaJarvis, там эта настройка не нужна."
+    },
+    {
+      "key": "light_from",
+      "label": "Свет горит с",
+      "type": "text",
+      "options_source": "time",
+      "default": "08:00",
+      "visible_if": [{ "key": "light", "one_of": ["Только днём"] }]
+    },
+    {
+      "key": "light_to",
+      "label": "Свет горит до",
+      "type": "text",
+      "options_source": "time",
+      "default": "23:00",
+      "visible_if": [{ "key": "light", "one_of": ["Только днём"] }]
     }
   ],
   "actions": [
