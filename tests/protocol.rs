@@ -2092,7 +2092,7 @@ async fn album_tool_plays_an_album_and_ends_the_conversation() {
 
 /// Живая проверка 02.01: после «перемотай на две минуты» Джарвис ещё восемь секунд слушал.
 #[tokio::test(flavor = "current_thread")]
-async fn seek_ends_the_conversation_and_pause_does_not() {
+async fn seek_is_silent_and_pause_does_not_end_the_conversation() {
     let mut p = harness::start("seekclose", None).await;
     p.playing();
     p.music("state", json!(null)).await;
@@ -2100,9 +2100,12 @@ async fn seek_ends_the_conversation_and_pause_does_not() {
     p.listen(300).await;
     let closed = |p: &harness::Plug| p.told.iter().filter(|(m, _)| m == "dialog.close").count();
     assert_eq!(closed(&p), 0, "паузу ставит и само ядро, пока слушает");
+    p.music("repeat", json!({"on": true})).await;
+    p.listen(300).await;
+    assert_eq!(p.told.pop().unwrap(), ("dialog.close".to_string(), json!({"now": false})), "повтора не слышно: пусть скажет");
     p.music("seek", json!({"delta": 120})).await;
     p.listen(300).await;
-    assert_eq!(closed(&p), 1);
+    assert_eq!(p.told.pop().unwrap(), ("dialog.close".to_string(), json!({"now": true})), "перемотку слышно и без слов");
     p.finish().await;
 }
 

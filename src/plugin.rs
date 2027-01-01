@@ -1729,9 +1729,10 @@ impl SpotifyPlugin {
 
     /// Договорить и закончить разговор: пока он открыт, музыка стоит на паузе. После `play_music` ядро делает это
     /// само, а после инструмента плагина ждёт продолжения. До YaJarvis 0.11.6 вызова нет, и всё идёт по-старому.
-    fn close_dialog(core: Option<HostLink>) {
+    /// `now` — молча, не дожидаясь ответа.
+    fn close_dialog(core: Option<HostLink>, now: bool) {
         if let Some(core) = core {
-            tokio::spawn(async move { core.call("dialog.close", json!({"now": false}), TELL_WAIT).await });
+            tokio::spawn(async move { core.call("dialog.close", json!({"now": now}), TELL_WAIT).await });
         }
     }
 
@@ -1841,7 +1842,8 @@ impl Plugin for SpotifyPlugin {
                     // «Перемотай на минуту» — просьба закончена, а ядро слушает дальше. «Дальше» и лайк сюда не входят: они чаще
                     // приходят из панели и от быстрых слов и оборвали бы чужой разговор.
                     if matches!(params["op"].as_str(), Some("seek" | "repeat")) && r["error"].is_null() {
-                        Self::close_dialog(core);
+                        // Перемотку слышно и так: ответ не нужен.
+                        Self::close_dialog(core, params["op"] == "seek");
                     }
                     Ok(r)
                 }
@@ -1855,7 +1857,7 @@ impl Plugin for SpotifyPlugin {
                     if let Some(e) = r["error"].as_str() {
                         return Ok(e.into());
                     }
-                    Self::close_dialog(core);
+                    Self::close_dialog(core, false);
                     Ok(format!("Включаю альбом {}.", r["value"]["Title"].as_str().unwrap_or(album)).into())
                 }
                 "tool" if params["name"] == PLAYLISTS_TOOL => {
@@ -1872,7 +1874,7 @@ impl Plugin for SpotifyPlugin {
                     };
                     let Ok(done) = tokio::time::timeout(TOOL_BUDGET, act).await else { return Ok(BUSY.into()) };
                     if done.is_some() {
-                        Self::close_dialog(core);
+                        Self::close_dialog(core, false);
                     }
                     Ok(done.unwrap_or(NOTHING).into())
                 }
@@ -1883,7 +1885,7 @@ impl Plugin for SpotifyPlugin {
                             return json!("Уже включаю.");
                         }
                         let done = sh.open().await;
-                        Self::close_dialog(core);
+                        Self::close_dialog(core, false);
                         done.map_or_else(|| fail("не отвечает").into(), |r| r["answer"].clone())
                     };
                     Ok(tokio::time::timeout(TOOL_BUDGET, act).await.unwrap_or(json!(BUSY)))
