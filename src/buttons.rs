@@ -11,7 +11,12 @@ const OURS: &str = "# Плагин Spotify для YaJarvis: кнопки кол�
 
 /// Оставляет кнопки Джарвису, если мост это умеет. Записанное руками не меняет.
 pub fn leave_to_jarvis(soloist: &Path) {
-    let conf = std::fs::read_to_string(soloist.join(CONF)).unwrap_or_default();
+    let conf = match std::fs::read_to_string(soloist.join(CONF)) {
+        Ok(conf) => conf,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // Прочитать не вышло, но файл есть, а в нём ключи: не трогаем.
+        Err(_) => return,
+    };
     if !conf.lines().any(|l| l.trim_start().starts_with(SETTING)) && known(soloist) {
         // В начало: мост читает только первые два килобайта.
         save(soloist, &format!("{OURS}{conf}"));
@@ -101,6 +106,12 @@ mod tests {
         let dir = soloist("hand", "HARDWARE_BUTTONS=", Some(hand));
         leave_to_jarvis(&dir);
         assert!(!unread(&dir) && !give_back(&dir));
+        // Комментарий не в UTF-8: ключи из такого файла не должны пропасть.
+        let odd = b"# \xca\xeb\xfe\xf7\nSPOTIFY_CLIENT_ID='id'\n";
+        std::fs::write(dir.join(CONF), odd).unwrap();
+        leave_to_jarvis(&dir);
+        assert_eq!(std::fs::read(dir.join(CONF)).unwrap(), odd);
+        std::fs::write(dir.join(CONF), hand).unwrap();
         assert_eq!(conf(&dir).as_deref(), Some(hand));
         std::fs::remove_dir_all(dir).unwrap();
     }

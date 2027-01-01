@@ -1404,7 +1404,10 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         let version = Some(std::fs::read(sh.ctx.dir.join("version")).ok());
         if version != checked {
             checked = version;
-            crate::buttons::leave_to_jarvis(&sh.ctx.dir);
+            // На Мини 1 жесты YaJarvis узнаёт только из журнала Алисы: пусть их пока ловит мост.
+            if !relay::is_mini1(&root) {
+                crate::buttons::leave_to_jarvis(&sh.ctx.dir);
+            }
         }
         let way = road.borrow_and_update().clone();
         let vpn = matches!(way, Some(Route::Vpn { .. }));
@@ -1835,8 +1838,9 @@ impl Plugin for SpotifyPlugin {
                 }
                 "music" => {
                     let r = sh.music(&params).await;
-                    // «Перемотай на минуту» — просьба закончена, а ядро слушает дальше. Если разговора нет, вызов ни на что не влияет.
-                    if matches!(params["op"].as_str(), Some("seek" | "next" | "prev" | "repeat" | "like")) && r["error"].is_null() {
+                    // «Перемотай на минуту» — просьба закончена, а ядро слушает дальше. «Дальше» и лайк сюда не входят: они чаще
+                    // приходят из панели и от быстрых слов и оборвали бы чужой разговор.
+                    if matches!(params["op"].as_str(), Some("seek" | "repeat")) && r["error"].is_null() {
                         Self::close_dialog(core);
                     }
                     Ok(r)
@@ -1935,8 +1939,9 @@ impl Plugin for SpotifyPlugin {
             "type": "function",
             "name": ALBUM_TOOL,
             "description": "Включить альбом в Spotify: «включи альбом Последний герой», «последний альбом Кино», «весь альбом Ночь». \
-                Вызывай его вместо play_music каждый раз, когда сказали «альбом»: play_music включит песню с тем же названием. \
-                Не вызывай, если назвали другой музыкальный сервис. Ответь одним-двумя словами: разговор после этого закончится.",
+                Вызывай его вместо play_music, когда сказали «альбом» и назвали Spotify, или он сейчас играет, или он основной сервис \
+                хозяина: play_music включит песню с тем же названием. Для альбома из другого сервиса — play_music. \
+                Ответь одним-двумя словами: разговор после этого закончится.",
             "parameters": {
                 "type": "object",
                 "properties": {"album": {"type": "string", "description": "исполнитель и название альбома, например «Кино Последний герой»; \

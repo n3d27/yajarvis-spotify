@@ -83,7 +83,7 @@ fn has_loop(root: &str) -> bool {
 
 /// Станция Мини 1: рабочего `aplay` в прошивке нет, и ядро играет своим `mini1-pcm`. По этому же файлу её узнаёт
 /// и само ядро. Звук из петли там играть нечем.
-fn is_mini1(root: &str) -> bool {
+pub fn is_mini1(root: &str) -> bool {
     Path::new(&format!("{root}/data/opt/jarvisd/mini1-pcm")).is_file()
 }
 

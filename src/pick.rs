@@ -160,10 +160,25 @@ pub fn album(name: &str, search: &Value) -> Option<Pick> {
                 || score(&named, title) >= ACCEPT_SCORE
                 || (heard && score(&words, &format!("{title} {artists}")) >= ACCEPT_SCORE))
     };
-    let found: Vec<&Value> = search.pointer("/albums/items")?.as_array()?.iter().filter(fits).collect();
-    let titled = || found.iter().find(|a| score(&words, s(a, "/name")) > 0.0).or(found.first());
-    let latest = || found.iter().filter(|a| s(a, "/album_type") != "single").max_by_key(|a| s(a, "/release_date"));
-    let a = if words.iter().any(|w| LATEST.contains(&w.as_str())) { latest().or_else(titled) } else { titled() }?;
+    let mut found: Vec<&Value> = search.pointer("/albums/items")?.as_array()?.iter().filter(fits).collect();
+    let said = |a: &Value, w: &String| score(std::slice::from_ref(w), s(a, "/name")) > 0.0;
+    let mut only = |good: &dyn Fn(&Value) -> bool| {
+        let any = found.iter().any(|a| good(a));
+        if any {
+            found.retain(|a| good(a));
+        }
+        any
+    };
+    // Назвали исполнителя: чужой альбом с тем же названием не нужен.
+    only(&|a| words.iter().any(|w| of_artist(w, &artist_names(a))));
+    // «Последний герой» — это название, если сказали его целиком, а «последний альбом Кино» — просьба.
+    let latest: Vec<&String> = words.iter().filter(|w| LATEST.contains(&w.as_str())).collect();
+    let whole = |a: &Value| norm(s(a, "/name")).split(' ').all(|t| words.iter().any(|w| score(std::slice::from_ref(w), t) > 0.0));
+    let newest = !latest.is_empty() && !only(&|a| latest.iter().all(|w| said(a, w)) && whole(a));
+    let by_date = || found.iter().filter(|a| s(a, "/album_type") != "single").max_by_key(|a| s(a, "/release_date"));
+    // «Кино» — альбом-тёзка, а не другой; «Ночь» — не «Ночь (концерт)».
+    let titled = || found.iter().filter(|a| words.iter().any(|w| said(a, w))).min_by_key(|a| norm(s(a, "/name")).split(' ').count());
+    let a = if newest { by_date() } else { titled() }.or(found.first())?;
     Some(Pick { uri: s(a, "/uri").to_string(), label: format!("{} — {}", artist_names(a), s(a, "/name")) })
 }
 
@@ -537,6 +552,21 @@ mod tests {
         assert_eq!(named("кино").as_deref(), Some("spotify:album:Кино"), "тёзка группы");
         assert_eq!(named("последний кино").as_deref(), Some("spotify:album:Кино"), "самый поздний, но не сингл");
         assert_eq!(named("новый ночь кино").as_deref(), Some("spotify:album:Ночь"));
+    }
+
+    /// Альбом из живой проверки 02.01. «Последний» здесь — часть названия, а не просьба о самом новом.
+    #[test]
+    fn last_hero_is_a_title_and_not_the_latest_album() {
+        let search = albums(&[("Другие", "Последний герой", "2021"), ("Kino", "Последний герой (Tribute)", "2020"), ("Kino", "Последний герой", "1989"), ("Kino", "Ночь", "1986")]);
+        let found = |q: &str| album(q, &search).map(|p| p.label);
+        for said in ["кино последний герой", "последний герой от кино", "kino последний герой"] {
+            assert_eq!(found(said).as_deref(), Some("Kino — Последний герой"), "{said}");
+        }
+        assert_eq!(found("последний герой").as_deref(), Some("Другие — Последний герой"), "без исполнителя верим порядку Spotify");
+        assert_eq!(found("последний кино").as_deref(), Some("Kino — Последний герой (Tribute)"), "самый поздний у Кино");
+        let world = albums(&[("Trivium", "Brave New World", "2023"), ("Iron Maiden", "Brave New World", "2000"), ("Iron Maiden", "Senjutsu", "2021")]);
+        assert_eq!(album("iron maiden brave new world", &world).map(|p| p.label).as_deref(), Some("Iron Maiden — Brave New World"));
+        assert_eq!(album("iron maiden latest", &world).map(|p| p.label).as_deref(), Some("Iron Maiden — Senjutsu"));
     }
 
     #[test]
