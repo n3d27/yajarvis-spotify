@@ -92,6 +92,20 @@ async fn uses_control_sh_when_present() {
     assert_eq!(env.lines(), vec!["control.sh cwd=/ next"]);
 }
 
+/// Станция 3, Issue #19: порт 9090 занят прошивкой, и Soloist слушает на другом.
+#[tokio::test(flavor = "current_thread")]
+async fn port_is_read_before_every_call() {
+    let env = Env::new("port", false, 1000);
+    let s = Soloist::new(&env.dir);
+    let port = env.dir.join("data/ws.port");
+    std::fs::create_dir_all(env.dir.join("data")).unwrap();
+    for (saved, used) in [("9095\n", "9095"), ("9096", "9096"), ("мусор", "9090")] {
+        std::fs::write(&port, saved).unwrap();
+        s.cmd(Op::Next).await.unwrap();
+        assert!(env.lines().last().unwrap().ends_with(&format!("ctl -w 127.0.0.1:{used} next")), "{:?}", env.lines());
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn control_sh_words() {
     let env = Env::new("words", true, 1000);

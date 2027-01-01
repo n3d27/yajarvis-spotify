@@ -224,7 +224,10 @@ mod harness {
         let mut stdout = child.stdout.take().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut settings = json!({"soloist_dir": sdir, "login_page": false, "liked_uri": "spotify:user:fake:collection",
-            "soloist_ws": listener.local_addr().unwrap().to_string(), "root_dir": root.join("sys").display().to_string()});
+            "root_dir": root.join("sys").display().to_string()});
+        // Порт Soloist пишет сам, плагин узнаёт его из этого файла.
+        std::fs::create_dir_all(solo.join("data")).unwrap();
+        std::fs::write(solo.join("data/ws.port"), listener.local_addr().unwrap().port().to_string()).unwrap();
         for (k, v) in extra.as_object().unwrap() {
             settings[k] = v.clone();
         }
@@ -778,7 +781,8 @@ async fn late_answer_does_not_skip_twice() {
 /// Напрямую не вышло — команду выполняет control.sh.
 #[tokio::test(flavor = "current_thread")]
 async fn control_sh_is_the_fallback() {
-    let mut p = harness::start_with("fallback", None, json!({"soloist_ws": "127.0.0.1:1"})).await;
+    let mut p = harness::start("fallback", None).await;
+    std::fs::write(p.solo.join("data/ws.port"), "1").unwrap();
     p.playing();
     p.music("state", json!(null)).await;
     p.music("pause", json!(null)).await;
@@ -1396,7 +1400,8 @@ async fn done_pause_stays_paused_when_soloist_answers_nothing() {
 /// Soloist не выполнил паузу: ядро должно увидеть, что музыка играет, а не считать её остановленной.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_pause_is_not_reported_as_paused() {
-    let mut p = harness::start_with("failedpause", None, json!({"soloist_ws": "127.0.0.1:1"})).await;
+    let mut p = harness::start("failedpause", None).await;
+    std::fs::write(p.solo.join("data/ws.port"), "1").unwrap();
     p.playing();
     p.music("state", json!(null)).await;
     std::fs::write(p.solo.join("scripts/control.sh"), "exit 1\n").unwrap();

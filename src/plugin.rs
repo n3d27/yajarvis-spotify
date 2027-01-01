@@ -11,7 +11,7 @@ use crate::pick::Kind;
 use crate::proxy::Proxy;
 use crate::relay;
 use crate::setup::{self, Setup};
-use crate::soloist::{Op, Reach, Soloist, SpotState, ws_addr};
+use crate::soloist::{Op, Reach, Soloist, SpotState};
 use crate::speaker::Speaker;
 use crate::start::run_start;
 use crate::web;
@@ -1368,10 +1368,11 @@ fn in_order(req: &Req) -> bool {
 }
 
 /// Следит за Soloist, пока жив плагин.
-async fn watch_soloist(state: Arc<Mutex<Shared>>, addr: Option<String>, core: HostLink, login: Arc<Login>) {
+async fn watch_soloist(state: Arc<Mutex<Shared>>, core: HostLink, login: Arc<Login>) {
     let mut wait = EVENTS_RETRY.0;
     loop {
-        if let Some(mut events) = Events::open(&addr.clone().unwrap_or_else(ws_addr)).await {
+        let addr = state.lock().unwrap().ctx.soloist.ws_addr();
+        if let Some(mut events) = Events::open(&addr).await {
             wait = EVENTS_RETRY.0;
             while let Some(sp) = events.playing().await {
                 let sh = state.lock().unwrap().clone();
@@ -1482,7 +1483,6 @@ fn spawn_queue(
     cache: Arc<Cache>,
     pausing: Arc<Mutex<Option<Pausing>>>,
     speaker: Arc<Speaker>,
-    addr: Option<String>,
 ) -> tokio::sync::mpsc::UnboundedSender<Order> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Order>();
     tokio::spawn(async move {
@@ -1491,7 +1491,7 @@ fn spawn_queue(
             if quick && op == Op::Resume {
                 speaker.free().await;
             }
-            let direct = quick && crate::events::command(&addr.clone().unwrap_or_else(ws_addr), &op).await.is_some();
+            let direct = quick && crate::events::command(&soloist.ws_addr(), &op).await.is_some();
             match if direct { Ok(()) } else { soloist.cmd(op).await } {
                 Ok(()) if pause => {
                     if let Some(p) = pausing.lock().unwrap().as_mut() {
@@ -1677,8 +1677,7 @@ impl SpotifyPlugin {
     pub fn new(settings: &Map<String, Value>, core: Option<HostLink>, zone: &str) -> Self {
         let cache = Arc::new(Cache::default());
         let pausing = Arc::new(Mutex::new(None));
-        // Другой адрес и другая папка бывают только в тестах.
-        let addr = settings.get("soloist_ws").and_then(Value::as_str).map(str::to_string);
+        // Другая папка бывает только в тестах.
         let root = settings.get("root_dir").and_then(Value::as_str).unwrap_or("");
         let speaker = Arc::new(Speaker::new(root));
         let state = Arc::new(Mutex::new(Shared {
@@ -1687,7 +1686,7 @@ impl SpotifyPlugin {
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
-            queue: spawn_queue(cache, pausing.clone(), speaker.clone(), addr.clone()),
+            queue: spawn_queue(cache, pausing.clone(), speaker.clone()),
             speaker,
             pausing,
             level: Arc::new(tokio::sync::watch::channel(Level::default()).0),
@@ -1700,7 +1699,7 @@ impl SpotifyPlugin {
         let on_change: OnChange = Box::new(move |settings| keys_changed(&st, settings));
         let setup = Setup::new(setup::Env { work: format!("{root}/tmp/soloist-setup").into(), ..Default::default() });
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change).with_setup(setup));
-        let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
+        let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), core, login.clone())));
         if let Some(core) = core.clone() {
             tokio::spawn(net::follow(core));
         }
