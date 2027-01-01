@@ -106,6 +106,8 @@ const PLAYLISTS_TOOL: &str = "spotify_playlists";
 const SHUFFLE_TOOL: &str = "spotify_shuffle";
 const RESUME_TOOL: &str = "spotify_resume";
 const NOTHING: &str = "Spotify сейчас ничего не играет.";
+/// Прошлая просьба заняла всё время, которое ядро ждёт инструмент.
+const BUSY: &str = "Spotify ещё включает прошлую просьбу. Повторите через несколько секунд.";
 const SOLOIST_DOWN: &str = "Spotify не играет: на колонке не найден плеер Soloist. Что делать, написано в настройках плагина Spotify.";
 const LOGGED_OUT_PREFIX: &str = "Spotify на колонке не в сети: откройте Spotify на телефоне и выберите ";
 const LOGGED_OUT_TAIL: &str = " — один раз, дальше колонка войдёт сама.";
@@ -171,6 +173,11 @@ impl Ctx {
         let soloist = soloist.unwrap_or_else(|| Arc::new(Soloist::new(&dir)));
         let duck = !settings.get("pause").and_then(Value::as_bool).unwrap_or(false);
         Ctx { keys, soloist, store: Path::new(DATA_DIR).join(keys::TOKEN_FILE), dir: dir.into(), duck, light: Light::parse(settings) }
+    }
+
+    /// Мосту Soloist велели оставить голосовые команды другим (`soloist mode yandex`).
+    fn bridge_is_deaf(&self) -> bool {
+        std::fs::read_to_string(self.dir.join("data/requests/mode_state")).is_ok_and(|mode| mode.trim() == "yandex")
     }
 
     /// Ответ, если Soloist не может играть: вышел из Spotify или не отвечает.
@@ -843,7 +850,7 @@ impl Shared {
     /// Следующий или предыдущий трек. С паузы — ещё и включить: ядро 0.11 ставит паузу само, пока
     /// слушает «следующий», а после смены трека музыку уже не возвращает.
     async fn skip(&self, op: Op) -> Result<(), String> {
-        if !self.speaker.alice_is_busy() {
+        if !self.speaker.alice_is_busy() || self.ctx.bridge_is_deaf() {
             return self.skip_now(op).await;
         }
         // «Алиса, дальше»: Джарвис услышал то же слово, но переключит мост Soloist. Вдвоём пропустили бы два трека.
@@ -1803,22 +1810,28 @@ impl Plugin for SpotifyPlugin {
                     }
                 }
                 "tool" if params["name"] == SHUFFLE_TOOL => {
-                    let _turn = sh.orders.lock().await;
                     let on = params["arguments"]["on"].as_bool().unwrap_or(true);
-                    let done = sh.shuffle(on).await;
+                    let act = async {
+                        let _turn = sh.orders.lock().await;
+                        sh.shuffle(on).await
+                    };
+                    let Ok(done) = tokio::time::timeout(TOOL_BUDGET, act).await else { return Ok(BUSY.into()) };
                     if done.is_some() {
                         Self::close_dialog(core);
                     }
                     Ok(done.unwrap_or(NOTHING).into())
                 }
                 "tool" if params["name"] == RESUME_TOOL => {
-                    let _turn = sh.orders.lock().await;
-                    if sh.core_just_asked() {
-                        return Ok("Уже включаю.".into());
-                    }
-                    let done = sh.open().await;
-                    Self::close_dialog(core);
-                    Ok(done.map_or_else(|| fail("не отвечает").into(), |r| r["answer"].clone()))
+                    let act = async {
+                        let _turn = sh.orders.lock().await;
+                        if sh.core_just_asked() {
+                            return json!("Уже включаю.");
+                        }
+                        let done = sh.open().await;
+                        Self::close_dialog(core);
+                        done.map_or_else(|| fail("не отвечает").into(), |r| r["answer"].clone())
+                    };
+                    Ok(tokio::time::timeout(TOOL_BUDGET, act).await.unwrap_or(json!(BUSY)))
                 }
                 "command" => {
                     let text = params.as_str().unwrap_or("");

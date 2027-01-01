@@ -733,6 +733,30 @@ async fn next_for_alice_is_left_to_her() {
     ms(1500).await;
     assert_eq!(p.log(), ["next"]);
     assert_eq!(p.wait_log(2).await, ["next", "next"]);
+    // Мосту Soloist велели не слушать голос: ждать его незачем.
+    std::fs::create_dir_all(p.solo.join("data/requests")).unwrap();
+    std::fs::write(p.solo.join("data/requests/mode_state"), "yandex\n").unwrap();
+    p.music("next", json!(null)).await;
+    ms(500).await;
+    assert_eq!(p.log(), ["next", "next", "next"]);
+    p.finish().await;
+}
+
+/// Две просьбы включить музыку подряд занимают Spotify надолго, а инструмент ядро ждёт 15 секунд. Не успели — честно
+/// говорим об этом, и команда не догоняет потом сама.
+#[tokio::test(flavor = "current_thread")]
+async fn tool_does_not_wait_for_a_busy_spotify_forever() {
+    let mut p = fake_spotify::plug_with("busytool", true, Trouble { slow_search: Some(Duration::from_secs(8)), ..Default::default() }).await;
+    for _ in 0..2 {
+        p.send("music", json!({"op": "play", "args": {"query": "небо"}})).await;
+    }
+    ms(300).await;
+    let asked = std::time::Instant::now();
+    let said = p.call("tool", json!({"name": "spotify_shuffle", "arguments": {"on": true}})).await;
+    assert!(asked.elapsed() < Duration::from_secs(14), "ядро уже не ждёт: {:?}", asked.elapsed());
+    assert!(said.as_str().unwrap().contains("ещё включает"), "{said}");
+    p.listen(8000).await;
+    assert!(!p.log().iter().any(|l| l.contains("shuffle on")), "{:?}", p.log());
     p.finish().await;
 }
 
@@ -1635,6 +1659,8 @@ mod fake_spotify {
         pub no_likes: bool,
         /// Список плейлистов приходит через столько.
         pub slow_lists: Duration,
+        /// Поиск отвечает через столько, вместо обычной половины секунды.
+        pub slow_search: Option<Duration>,
     }
 
     fn answer(path: &str, trouble: Trouble) -> Value {
@@ -1656,7 +1682,7 @@ mod fake_spotify {
             }
             "/v1/me/albums" => json!({"total": 0, "items": []}),
             "/v1/search" => {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(trouble.slow_search.unwrap_or(Duration::from_millis(500)));
                 if query.contains("type=album&") {
                     let found = if said("рови") { vec![json!({"uri": "spotify:album:blood", "name": "Группа крови", "artists": [{"name": "Кино"}]})] } else { vec![] };
                     return json!({"albums": {"items": found}});
@@ -2027,6 +2053,11 @@ async fn album_is_not_a_song_of_the_same_name() {
     // Такого альбома нет: лучше песня, чем ничего.
     let r = p.music("play", json!({"query": "альбом Небо"})).await;
     assert_eq!(r["value"]["ID"], "spotify:track:sky", "{r}");
+    // Слово «album» в общем поиске только мешает: раньше так не находилось ничего.
+    for q in ["Кино album", "album Кино", "Кино альбома"] {
+        let r = p.music("play", json!({"query": q})).await;
+        assert_eq!(r["value"]["ID"], "spotify:track:blood", "{q}: {r}");
+    }
     p.finish().await;
 }
 

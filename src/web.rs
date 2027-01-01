@@ -356,6 +356,9 @@ pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Res
             return Ok(Some(p));
         }
     }
+    // Дальше слово «album» только мешает: «Кино album» в общем поиске не находит ничего.
+    let album = album_name(query).filter(|_| kind == Kind::Any);
+    let query = album.as_deref().unwrap_or(query);
     let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
     let found = pick(query, kind, &general);
     // «Группа Алиса» в общем поиске не нашлась: ищем по имени, без слова «группа».
