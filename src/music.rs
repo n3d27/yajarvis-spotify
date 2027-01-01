@@ -140,7 +140,7 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
             let paused = sp.status == "paused";
             let status = if playing { format!("Играет {}", label(sp)) } else { format!("На паузе {}", label(sp)) };
             json!({"playing": playing, "active": true, "paused": paused, "repeat": sp.repeat == "track",
-                "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "dur": sp.dur_ms as f64 / 1000.0, "status": status})
+                "cur": track(sp), "pos": sp.pos_now() as f64 / 1000.0, "dur": sp.dur_ms as f64 / 1000.0, "status": status})
         }
         None => idle,
     }

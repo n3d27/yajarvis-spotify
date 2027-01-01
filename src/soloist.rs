@@ -24,6 +24,8 @@ pub struct SpotState {
     pub album: String,
     pub cover: String,
     pub pos_ms: u64,
+    /// Когда позиция была такой, мс Unix. 0 — время трека не идёт.
+    pub at_ms: u64,
     pub dur_ms: u64,
     pub context: String,
     pub shuffle: bool,
@@ -48,6 +50,7 @@ pub fn parse_upcoming(json: &str) -> Vec<SpotState> {
 
 pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
     let item = v.get("item")?;
+    let runs = v.pointer("/position/speed").and_then(Value::as_f64).unwrap_or(0.0) != 0.0;
     let uri = item.get("uri")?.as_str()?.to_string();
     if uri.is_empty() {
         return None;
@@ -92,6 +95,7 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
         album: name_of(deco.and_then(|d| d.pointer("/parent/entity/decorations"))),
         cover,
         pos_ms: v.pointer("/position/position_ms").and_then(Value::as_u64).unwrap_or(0),
+        at_ms: v.pointer("/position/timestamp_ms").and_then(Value::as_u64).filter(|_| runs).unwrap_or(0),
         dur_ms: deco.and_then(|d| d.pointer("/playback/duration_ms")).and_then(Value::as_u64).unwrap_or(0),
         context: v.pointer("/context/uri").and_then(Value::as_str).unwrap_or("").to_string(),
         shuffle: v.pointer("/options/shuffle").and_then(Value::as_bool).unwrap_or(false),
@@ -102,6 +106,19 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
 }
 
 impl SpotState {
+    /// Позиция сейчас. Ядро получает ответ прошлого опроса: без поправки время на часах отставало бы на секунду-две.
+    pub fn pos_now(&self) -> u64 {
+        self.pos_at(now_epoch_ms())
+    }
+
+    fn pos_at(&self, now_ms: u64) -> u64 {
+        if self.at_ms == 0 || self.status != "playing" || self.buffering {
+            return self.pos_ms;
+        }
+        let pos = self.pos_ms + now_ms.saturating_sub(self.at_ms);
+        if self.dur_ms > 0 { pos.min(self.dur_ms.max(self.pos_ms)) } else { pos }
+    }
+
     /// Повторяемый трек дошёл до конца. Если это надолго, он застрял: Soloist или ждёт на последних
     /// секундах (`buffering`), или считает время дальше, а сначала не начинает.
     /// Застрявшее давно не трогаем: музыка не должна заиграть сама спустя минуты.
@@ -114,19 +131,6 @@ impl SpotState {
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
-}
-
-/// Сколько трек уже сыграл: позиция + время с момента снимка, если скорость не нулевая
-/// (как в request_state.sh). Без валидной позиции — `None`.
-fn played_ms(json: &str, now_ms: u64) -> Option<u64> {
-    let v: Value = serde_json::from_str(json.trim()).ok()?;
-    let pos = v.pointer("/position/position_ms")?.as_u64()?;
-    let ts = v.pointer("/position/timestamp_ms").and_then(Value::as_u64).unwrap_or(0);
-    let speed = v.pointer("/position/speed").and_then(Value::as_f64).unwrap_or(0.0);
-    if ts < 1000 {
-        return Some(pos);
-    }
-    Some(if speed != 0.0 { pos + now_ms.saturating_sub(ts) } else { pos })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,7 +399,7 @@ impl Soloist {
             Op::Prev => {
                 // «Назад» всегда предыдущий трек: после 3 с первый prev лишь перематывает в начало.
                 let raw = self.now_raw().await.unwrap_or_default();
-                if played_ms(&raw, now_epoch_ms()).is_some_and(|p| p >= PREV_REWIND_MS) {
+                if parse_now(&raw).is_some_and(|s| s.pos_now() >= PREV_REWIND_MS) {
                     self.ctl(&["prev"], CALL_TIMEOUT).await?;
                     tokio::time::sleep(PREV_PAUSE).await;
                 }
@@ -425,11 +429,16 @@ mod tests {
         assert!(s.shuffle);
     }
     #[test]
-    fn played_ms_accounts_for_staleness() {
-        let j = |pos: u64, ts: u64, sp: u32| format!("{{\"position\":{{\"position_ms\":{pos},\"timestamp_ms\":{ts},\"speed\":{sp}}}}}");
-        assert_eq!(played_ms(&j(1000, 1_700_000_000_000, 1), 1_700_000_010_000), Some(11_000));
-        assert_eq!(played_ms(&j(1000, 1_700_000_000_000, 0), 1_700_000_010_000), Some(1000));
-        assert_eq!(played_ms("garbage", 0), None);
+    fn position_goes_on_after_the_answer() {
+        let at = |status: &str, speed: u32, later: u64| {
+            let json = include_str!("../tests/fixtures/now_playing.json")
+                .replacen("\"status\":\"paused\"", &format!("\"status\":\"{status}\""), 1)
+                .replacen("\"speed\":0", &format!("\"speed\":{speed}"), 1);
+            parse_now(&json).unwrap().pos_at(1_700_000_000_000 + later)
+        };
+        assert_eq!((at("playing", 1, 2000), at("playing", 0, 2000)), (64_762, 62_762));
+        assert_eq!((at("paused", 1, 2000), at("buffering", 1, 2000)), (62_762, 62_762), "звук не идёт");
+        assert_eq!(at("playing", 1, 600_000), 178_614, "не дальше конца трека");
     }
     #[test]
     fn device_name_formats() {

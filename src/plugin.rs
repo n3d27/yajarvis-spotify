@@ -1135,7 +1135,7 @@ impl Shared {
             Req::Next => self.skip(Op::Next).await.map(|()| json!(true)),
             Req::Prev => self.skip(Op::Prev).await.map(|()| json!(true)),
             Req::Seek { delta, abs } => {
-                let pos = self.seen().sp.map_or(0, |s| s.pos_ms);
+                let pos = self.seen().sp.map_or(0, |s| s.pos_now());
                 match music::seek_target(pos, delta, abs) {
                     Some(ms) => self.transport(Op::Seek(ms)).await.map(|()| json!(true)),
                     None => Err(UNKNOWN.into()),
@@ -1458,14 +1458,22 @@ enum Done {
 
 /// Как часто смотреть, не пора ли погасить или зажечь кольцо.
 const LIGHT_EVERY: Duration = Duration::from_secs(5);
+/// За столько мост читает просьбу: он смотрит в файл двадцать раз в секунду.
+const LIGHT_NEXT: Duration = Duration::from_millis(200);
 
 /// Следит, чтобы свет в такт музыке горел, когда просят настройки. `zone` — часовой пояс из YaJarvis.
-async fn mind_light(state: Arc<Mutex<Shared>>, root: String, zone: String) {
+async fn mind_light(state: Arc<Mutex<Shared>>, root: String, zone: String, set: Arc<tokio::sync::Notify>) {
+    let (mut keeper, mut told) = (light::Keeper::default(), false);
     loop {
         let ctx = state.lock().unwrap().ctx.clone();
         let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs() as i64);
-        ctx.light.keep(&ctx.dir, Path::new(DATA_DIR), &root, light::local(&zone, utc));
-        tokio::time::sleep(LIGHT_EVERY).await;
+        let now = light::local(&zone, utc);
+        if now.is_none() && matches!(ctx.light, Light::Day(..)) && !std::mem::replace(&mut told, true) {
+            eprintln!("spotify-плагин: не знаю часовой пояс «{zone}», свет в такт музыке горит всегда");
+        }
+        let taken = light::led_by_yajarvis(&root, relay::available(&ctx.dir));
+        let asked = keeper.keep(ctx.light, &ctx.dir, Path::new(DATA_DIR), taken, now);
+        let _ = tokio::time::timeout(if asked { LIGHT_NEXT } else { LIGHT_EVERY }, set.notified()).await;
     }
 }
 
@@ -1564,6 +1572,9 @@ pub struct SpotifyPlugin {
     watch: Option<tokio::task::JoinHandle<()>>,
     /// Следит, как запущен Soloist: через VPN ли он ходит и куда играет.
     guide: Option<tokio::task::JoinHandle<()>>,
+    /// Следит за светом в такт музыке; будят его, когда сменили настройку.
+    light: Option<tokio::task::JoinHandle<()>>,
+    light_set: Arc<tokio::sync::Notify>,
     /// Корень файловой системы; не пуст только в тестах.
     root: String,
 }
@@ -1650,6 +1661,16 @@ async fn release_soloist(dir: &std::path::Path, root: &str, login: &Login) {
     }
 }
 
+/// Плагин удаляют: зажигает свет, который погасил он.
+async fn release_light(dir: &Path) {
+    for _ in 0..10 {
+        if !light::give_back(dir, Path::new(DATA_DIR)) {
+            return;
+        }
+        tokio::time::sleep(LIGHT_NEXT).await;
+    }
+}
+
 impl SpotifyPlugin {
     /// `core` — связь с ядром; без неё плагин только отвечает.
     /// `zone` — часовой пояс колонки.
@@ -1681,11 +1702,12 @@ impl SpotifyPlugin {
         let login = Arc::new(Login::new(PathBuf::from(DATA_DIR), settings.clone(), web::Base::default(), on_change).with_setup(setup));
         let watch = core.clone().map(|core| tokio::spawn(watch_soloist(state.clone(), addr, core, login.clone())));
         if let Some(core) = core.clone() {
-            tokio::spawn(net::follow(core.clone()));
-            tokio::spawn(mind_light(state.clone(), root.to_string(), zone.to_string()));
+            tokio::spawn(net::follow(core));
         }
+        let light_set = Arc::new(tokio::sync::Notify::new());
+        let light = core.is_some().then(|| tokio::spawn(mind_light(state.clone(), root.to_string(), zone.to_string(), light_set.clone())));
         let guide = core.clone().map(|core| tokio::spawn(guide_soloist(state.clone(), login.clone(), root.to_string(), core)));
-        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, root: root.to_string() };
+        let p = SpotifyPlugin { state, login, server: Mutex::new(None), core, watch, guide, light, light_set, root: root.to_string() };
         p.apply(settings, true);
         p
     }
@@ -1715,6 +1737,7 @@ impl SpotifyPlugin {
             st.ctx = ctx.clone();
             ctx
         };
+        self.light_set.notify_one();
         if announce {
             let keys_ok = ctx.keys.can_search();
             let soloist = ctx.soloist.clone();
@@ -1782,8 +1805,8 @@ impl Plugin for SpotifyPlugin {
         if method == "event" {
             sh.dialog(params["type"].as_str().unwrap_or(""));
         }
-        if method == "uninstall" && let Some(h) = &self.guide {
-            h.abort();
+        if method == "uninstall" {
+            [&self.guide, &self.light].into_iter().flatten().for_each(|h| h.abort());
         }
         let (login, core, root) = (self.login.clone(), self.core.clone(), self.root.clone());
         let action = params.get("action").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1840,7 +1863,7 @@ impl Plugin for SpotifyPlugin {
                 }
                 // Ядро ждёт уборки 6 секунд.
                 "uninstall" => {
-                    release_soloist(&sh.ctx.dir, &root, &login).await;
+                    tokio::join!(release_soloist(&sh.ctx.dir, &root, &login), release_light(&sh.ctx.dir));
                     Ok(Value::Null)
                 }
                 _ => Ok(Value::Null),

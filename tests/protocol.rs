@@ -536,6 +536,8 @@ async fn new_music_does_not_inherit_the_repeat() {
 #[tokio::test(flavor = "current_thread")]
 async fn shuffle_ends_the_repeat_of_one_track() {
     let mut p = harness::start("mixrepeat", None).await;
+    // Первый опрос мог бы ещё застать прежнюю музыку.
+    p.music("state", json!(null)).await;
     p.now(r#"{"shuffle":false,"repeat":"track"}"#, "playing", 62_762);
     assert_eq!(p.call("tool", json!({"name": "spotify_shuffle", "arguments": {"on": true}})).await, "Перемешал.");
     assert_eq!(p.wait_log(2).await, ["shuffle on", "repeat off"]);
@@ -1684,7 +1686,7 @@ mod fake_spotify {
             "/v1/search" => {
                 std::thread::sleep(trouble.slow_search.unwrap_or(Duration::from_millis(500)));
                 if query.contains("type=album&") {
-                    let found = if said("рови") { vec![json!({"uri": "spotify:album:blood", "name": "Группа крови", "artists": [{"name": "Кино"}]})] } else { vec![] };
+                    let found = if said("рови") || said("кино") { vec![json!({"uri": "spotify:album:blood", "name": "Группа крови", "artists": [{"name": "Кино"}]})] } else { vec![] };
                     return json!({"albums": {"items": found}});
                 }
                 if query.contains("type=artist&") {
@@ -1692,6 +1694,8 @@ mod fake_spotify {
                 }
                 let found = if said("плейлист") {
                     vec![track("namesake", "Мой плейлист", "Ангел")]
+                } else if said("тарый") {
+                    vec![track("old", "Старый альбом", "Другие")]
                 } else if said("узык") {
                     vec![track("mirage", "Музыка нас связала", "Мираж")]
                 } else if said("лиса") || said("ебо") {
@@ -2050,14 +2054,15 @@ async fn album_is_not_a_song_of_the_same_name() {
     }
     let r = p.music("play", json!({"query": "группа крови"})).await;
     assert_eq!(r["value"]["ID"], "spotify:track:blood", "{r}");
-    // Такого альбома нет: лучше песня, чем ничего.
-    let r = p.music("play", json!({"query": "альбом Небо"})).await;
-    assert_eq!(r["value"]["ID"], "spotify:track:sky", "{r}");
-    // Слово «album» в общем поиске только мешает: раньше так не находилось ничего.
-    for q in ["Кино album", "album Кино", "Кино альбома"] {
+    let r = p.music("play", json!({"query": "Кино album"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:album:blood", "любой альбом Кино: {r}");
+    // Такого альбома нет: так и говорим, а не включаем песню или другой альбом.
+    for q in ["альбом Небо", "альбом Кино Червячки"] {
         let r = p.music("play", json!({"query": q})).await;
-        assert_eq!(r["value"]["ID"], "spotify:track:blood", "{q}: {r}");
+        assert_eq!(r["error"], format!("В Spotify не нашёл «{q}»."), "{r}");
     }
+    let r = p.music("play", json!({"query": "старый альбом"})).await;
+    assert_eq!(r["value"]["ID"], "spotify:track:old", "песня так называется: {r}");
     p.finish().await;
 }
 
@@ -2222,6 +2227,59 @@ async fn soloist_plays_on_its_own_after_the_plugin_is_removed() {
     // И до самого конца ничего не меняет обратно.
     p.listen(4000).await;
     assert_eq!((p.starts().len(), p.plays_into().as_str()), (starts + 1, ""));
+    p.finish().await;
+}
+
+/// Часы на колонке показывают время трека. Ответ прошлого опроса старше секунды, и время отставало (живая проверка 02.01).
+#[tokio::test(flavor = "current_thread")]
+async fn track_time_does_not_lag_behind() {
+    let mut p = harness::start("clock", None).await;
+    p.playing();
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let now = std::fs::read_to_string(p.solo.join("now.json")).unwrap();
+    std::fs::write(p.solo.join("now.json"), now.replacen("1700000000000", &unix.to_string(), 1).replacen("\"speed\":0", "\"speed\":1", 1)).unwrap();
+    p.music("state", json!(null)).await;
+    ms(700).await;
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    let pos = p.music("state", json!(null)).await["state"]["pos"].as_f64().unwrap();
+    let want = 62.762 + (at - unix) as f64 / 1000.0;
+    assert!((pos - want).abs() < 0.15, "{pos} вместо {want}");
+    p.finish().await;
+}
+
+/// Плагин погасил огоньки моста: при удалении он их зажигает.
+#[tokio::test(flavor = "current_thread")]
+async fn light_follows_the_setting_and_comes_back_after_removal() {
+    let mut p = harness::start_with("light", None, json!({"pause": true})).await;
+    let requests = p.solo.join("data/requests");
+    std::fs::create_dir_all(&requests).unwrap();
+    // Мост: читает слово и запоминает.
+    let r = requests.clone();
+    let bridge = tokio::spawn(async move {
+        loop {
+            if let Ok(word) = std::fs::read_to_string(r.join("led")) {
+                std::fs::remove_file(r.join("led")).unwrap();
+                let (lamp, state) = match word.trim() {
+                    "f0" => ("led_fx_state", "off"),
+                    "f1" => ("led_fx_state", "on"),
+                    word => ("led_state", if word == "off" { "off" } else { "on" }),
+                };
+                std::fs::write(r.join(lamp), state).unwrap();
+            }
+            ms(20).await;
+        }
+    });
+    let lamps = || ["led_state", "led_fx_state"].map(|f| std::fs::read_to_string(requests.join(f)).unwrap_or_default());
+    p.listen(500).await;
+    assert_eq!(lamps(), ["", ""], "по умолчанию не трогаем");
+    let mut dark = p.settings.clone();
+    dark["light"] = json!("Никогда");
+    p.call("configure", dark).await;
+    p.listen(1000).await;
+    assert_eq!(lamps(), ["off", "off"]);
+    p.call("uninstall", json!(null)).await;
+    assert_eq!(lamps(), ["on", "on"]);
+    bridge.abort();
     p.finish().await;
 }
 

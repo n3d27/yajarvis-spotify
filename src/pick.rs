@@ -121,6 +121,25 @@ pub fn album_name(query: &str) -> Option<String> {
     (!album.is_empty() && rest.iter().any(|w| !w.is_empty())).then(|| rest.join(" "))
 }
 
+/// Альбом, который назвали: «Моргенштерна Легендарная пыль». Исполнитель в счёт не идёт: иначе вместо альбома, которого нет,
+/// включался бы другой его альбом. Назвали только исполнителя — подойдёт любой.
+pub fn album(name: &str, search: &Value) -> Option<Pick> {
+    let words = query_words(name);
+    if words.is_empty() {
+        return None;
+    }
+    let albums = search.pointer("/albums/items")?.as_array()?;
+    let asked = |a: &&Value| {
+        let artists = artist_names(a);
+        let title: Vec<String> = words.iter().filter(|w| score(std::slice::from_ref(w), &artists) == 0.0 && !names_artist(w, &artists)).cloned().collect();
+        !s(a, "/uri").is_empty() && (title.is_empty() || score(&title, s(a, "/name")) >= ACCEPT_SCORE)
+    };
+    // «Кино Кино»: альбом с тем же именем, что у группы, лучше другого.
+    let found = || albums.iter().filter(asked);
+    let a = found().find(|a| score(&words, s(a, "/name")) > 0.0).or_else(|| found().next())?;
+    Some(Pick { uri: s(a, "/uri").to_string(), label: format!("{} — {}", artist_names(a), s(a, "/name")) })
+}
+
 fn word_hit(word: &str, hay: &str) -> bool {
     if word.chars().count() >= 3 {
         hay.contains(word)
@@ -437,6 +456,23 @@ mod tests {
         assert_eq!(heard("мой плейлист"), None);
         assert_eq!(heard(""), None);
         assert_eq!(own("мои треки", &[serde_json::json!({"Title": "Мои треки Shazam"})]).map(|p| s(p, "/Title")), Some("Мои треки Shazam"));
+    }
+
+    /// Живая проверка 02.01: «альбом Моргенштерна Червячки». Такого нет, и другой его альбом вместо него не нужен.
+    #[test]
+    fn missing_album_is_not_replaced_by_another_one() {
+        let albums: Vec<Value> = [("ЛЕГЕНДАРНАЯ ПЫЛЬ", "MORGENSHTERN"), ("Thriller", "Michael Jackson"), ("Группа крови", "Кино"), ("Кино", "Кино")]
+            .iter().map(|(name, artist)| serde_json::json!({"uri": format!("spotify:album:{name}"), "name": name, "artists": [{"name": artist}]})).collect();
+        let search = serde_json::json!({"albums": {"items": albums}});
+        let named = |q: &str| album(q, &search).map(|p| p.label);
+        for missing in ["моргенштерна червячки", "michael jackson червячки", "кино червячки", "червячки"] {
+            assert_eq!(named(missing), None, "{missing}");
+        }
+        assert_eq!(named("моргенштерна легендарная пыль").as_deref(), Some("MORGENSHTERN — ЛЕГЕНДАРНАЯ ПЫЛЬ"));
+        assert_eq!(named("michael jackson thriller").as_deref(), Some("Michael Jackson — Thriller"));
+        assert_eq!(named("группа крови").as_deref(), Some("Кино — Группа крови"));
+        assert_eq!(named("моргенштерна").as_deref(), Some("MORGENSHTERN — ЛЕГЕНДАРНАЯ ПЫЛЬ"), "любой его альбом");
+        assert_eq!(named("кино").as_deref(), Some("Кино — Кино"));
     }
 
     fn found(names: &[(&str, &str)]) -> Value {

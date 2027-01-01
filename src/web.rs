@@ -349,16 +349,16 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 }
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
-    // Просили альбом: одноимённая песня в общем поиске стоит выше. Не нашёлся — ищем как обычно.
+    // Просили альбом. Нет такого — так и скажем: песня с этим названием или другой альбом исполнителя его не заменят.
+    // Другое дело песня, которая сама называется «Старый альбом».
     if kind == Kind::Any && let Some(name) = album_name(query) {
         let v = app_get(keys, base, search_url(&base.api, &name, Kind::Album)).await?;
-        if let Some(p) = pick(&name, Kind::Album, &v) {
+        if let Some(p) = crate::pick::album(&name, &v) {
             return Ok(Some(p));
         }
+        let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
+        return Ok(crate::pick::song_called(query, &general, false));
     }
-    // Дальше слово «album» только мешает: «Кино album» в общем поиске не находит ничего.
-    let album = album_name(query).filter(|_| kind == Kind::Any);
-    let query = album.as_deref().unwrap_or(query);
     let general = app_get(keys, base, search_url(&base.api, query, kind)).await?;
     let found = pick(query, kind, &general);
     // «Группа Алиса» в общем поиске не нашлась: ищем по имени, без слова «группа».
