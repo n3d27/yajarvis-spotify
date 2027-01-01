@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-pub const WS_ADDR: &str = "127.0.0.1:9090";
+/// Порт, на котором запущен Soloist: его пишет `start.sh`. Обычно это 9090, но на Станции 3 порт занят прошивкой.
+const PORT_FILE: &str = "/tmp/soloist.port";
+const DEFAULT_PORT: u16 = 9090;
 const NOW_TIMEOUT: Duration = Duration::from_secs(4);
 const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTIVATE_PAUSE: Duration = Duration::from_millis(300);
@@ -14,6 +16,17 @@ const PREV_PAUSE: Duration = Duration::from_millis(300);
 /// Spotify «prev» после 3 с проигрывания лишь перематывает трек в начало.
 const TERM_GRACE: Duration = Duration::from_millis(300);
 const PREV_REWIND_MS: u64 = 3000;
+
+/// Адрес WebSocket Soloist. Спрашивать перед каждым подключением: после перезапуска порт может стать другим.
+pub fn ws_addr() -> String {
+    addr_from(std::fs::read_to_string(PORT_FILE).ok().as_deref())
+}
+
+/// Пакеты Soloist, которые файла не пишут, всегда занимают 9090.
+fn addr_from(saved: Option<&str>) -> String {
+    let port = saved.and_then(|s| s.trim().parse().ok()).filter(|p| *p != 0).unwrap_or(DEFAULT_PORT);
+    format!("127.0.0.1:{port}")
+}
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize)]
 pub struct SpotState {
@@ -278,7 +291,7 @@ impl Soloist {
 
     fn ctl_cmd(&self, args: &[&str]) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(self.dir.join("bin/soloist"));
-        cmd.args(["ctl", "-w", WS_ADDR]).args(args).env("LD_LIBRARY_PATH", self.dir.join("lib64"));
+        cmd.args(["ctl", "-w", &ws_addr()]).args(args).env("LD_LIBRARY_PATH", self.dir.join("lib64"));
         without_rseq(&mut cmd);
         cmd
     }
@@ -416,6 +429,14 @@ impl Soloist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_follows_the_port_soloist_was_started_on() {
+        assert_eq!(addr_from(Some("9095\n")), "127.0.0.1:9095");
+        for old_package_or_junk in [None, Some(""), Some("0"), Some("99999"), Some("9095; reboot")] {
+            assert_eq!(addr_from(old_package_or_junk), "127.0.0.1:9090");
+        }
+    }
+
     #[test]
     fn parse_now_reads_track() {
         let s = parse_now(include_str!("../tests/fixtures/now_playing.json")).unwrap();
