@@ -191,6 +191,8 @@ async fn http(method: &'static str, url: String, auth: String, form: &[(&'static
         Route::Blocked(why) => return Err(format!("{}: {why}", net::VPN_DOWN)),
     };
     let form: Vec<(&'static str, String)> = form.iter().map(|(k, v)| (*k, v.to_string())).collect();
+    // Лайку и очереди тело ответа не нужно: хватает кода.
+    let reads = method == "GET" || !form.is_empty();
     tokio::task::spawn_blocking(move || {
         let req = agent.build().request(method, &url).set("Authorization", &auth);
         let res = if !form.is_empty() {
@@ -203,8 +205,12 @@ async fn http(method: &'static str, url: String, auth: String, form: &[(&'static
         match res {
             Ok(r) | Err(ureq::Error::Status(_, r)) => {
                 let status = r.status();
-                let body = r.into_string().map_err(|_| "не удалось прочитать ответ Spotify".to_string())?;
-                Ok(Reply { status, body })
+                match r.into_string() {
+                    Ok(body) => Ok(Reply { status, body }),
+                    Err(_) if reads && (200..300).contains(&status) => Err("не удалось прочитать ответ Spotify".into()),
+                    // Отказ и без тела понятен по коду.
+                    Err(_) => Ok(Reply { status, body: String::new() }),
+                }
             }
             Err(_) => Err("нет связи со Spotify".into()),
         }
@@ -487,6 +493,10 @@ mod tests {
 
     /// Один ответ вместо Spotify. Дожидаемся всех заголовков, прежде чем закрывать соединение.
     async fn http_reply(headers: &str, body: &[u8]) -> Result<Reply, String> {
+        reply_to("GET", "200 OK", headers, body).await
+    }
+
+    async fn reply_to(method: &'static str, status: &str, headers: &str, body: &[u8]) -> Result<Reply, String> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -500,12 +510,12 @@ mod tests {
                 assert!(reader.read_line(&mut line).await.unwrap() > 0);
                 if line == "\r\n" { break; }
             }
-            let head = format!("HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n");
+            let head = format!("HTTP/1.1 {status}\r\n{headers}\r\nConnection: close\r\n\r\n");
             socket.write_all(head.as_bytes()).await.unwrap();
             socket.write_all(body).await.unwrap();
             socket.shutdown().await.unwrap();
         };
-        let (reply, ()) = tokio::join!(http("GET", url, String::from("Bearer test"), &[]), serve);
+        let (reply, ()) = tokio::join!(http(method, url, String::from("Bearer test"), &[]), serve);
         reply
     }
 
@@ -526,6 +536,23 @@ mod tests {
     async fn truncated_reply_is_a_read_error() {
         let reply = http_reply("Content-Length: 100", b"{").await;
         assert_eq!(reply.err().as_deref(), Some("не удалось прочитать ответ Spotify"));
+    }
+
+    /// Оборвался отказ: по коду всё равно видно, почему Spotify отказал.
+    #[tokio::test]
+    async fn truncated_refusal_keeps_its_status() {
+        for (status, code) in [("401 Unauthorized", 401), ("403 Forbidden", 403), ("429 Too Many Requests", 429)] {
+            assert_eq!(reply_to("GET", status, "Content-Length: 100", b"{").await.unwrap().status, code);
+        }
+    }
+
+    /// Лайк поставлен, а тело ответа никому не нужно: его обрыв — не ошибка.
+    #[tokio::test]
+    async fn done_is_done_even_if_the_reply_is_broken() {
+        let empty_gzip = "Content-Encoding: gzip\r\nContent-Length: 0";
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(reply_to(method, "200 OK", empty_gzip, b"").await.unwrap().status, 200, "{method}");
+        }
     }
 
     #[test]
