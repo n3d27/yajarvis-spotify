@@ -1,10 +1,10 @@
 # Версии Soloist и YaJarvis
 
-На чём проверен плагин и что смотреть при новых выпусках. Последняя сверка: 30.12.2026, плагин 0.3.8.
+На чём проверен плагин и что смотреть при новых выпусках. Последняя сверка: 02.01.2027, плагин 0.3.10.
 
 | Что | Проверено с плагином | Последняя на дату сверки |
 |---|---|---|
-| Пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite/releases) | v1.6.3 | v1.6.4 (проверен по файлам) |
+| Пакет [soloist-station-lite](https://github.com/Horohi/soloist-station-lite/releases) | v1.6.4 | v1.6.4 |
 | Плеер Soloist внутри пакета | 1.3.10 | [2.1.0](https://developer.spotify.com/documentation/soloist/reference/changelog) |
 | [YaJarvis](https://github.com/newfpv/YaJarvis/releases) | 0.11.9 | 0.11.9 |
 
