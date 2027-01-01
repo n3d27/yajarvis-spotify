@@ -133,14 +133,14 @@ pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {
         // Остановленный Spotify остаётся источником на паузе: ядро опрашивает только активный
         // источник и иначе не заметит, что Soloist снова заиграл.
         Some(sp) if v.stopped => json!({"playing": false, "active": true, "paused": true, "repeat": sp.repeat == "track",
-            "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": format!("На паузе {}", label(sp))}),
+            "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "dur": sp.dur_ms as f64 / 1000.0, "status": format!("На паузе {}", label(sp))}),
         None if v.stopped => idle,
         Some(sp) => {
             let playing = sp.status == "playing";
             let paused = sp.status == "paused";
             let status = if playing { format!("Играет {}", label(sp)) } else { format!("На паузе {}", label(sp)) };
             json!({"playing": playing, "active": true, "paused": paused, "repeat": sp.repeat == "track",
-                "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "status": status})
+                "cur": track(sp), "pos": sp.pos_ms as f64 / 1000.0, "dur": sp.dur_ms as f64 / 1000.0, "status": status})
         }
         None => idle,
     }
@@ -482,6 +482,9 @@ mod tests {
         assert_eq!(r["active"], true);
         assert_eq!(r["paused"], false);
         assert_eq!(r["pos"], 12.5);
+        // Без длины песни колонка вместо «осталось до конца» показывает часы (жалоба со Станции Миди).
+        assert_eq!(r["dur"], 240.0);
+        assert_eq!(remote(Some(&sp("paused")), &View { stopped: true, ..Default::default() })["dur"], 240.0);
         assert_eq!(r["cur"]["Title"], "Группа крови");
         assert_eq!(r["status"], "Играет «Группа крови» — Кино");
         let r = remote(Some(&sp("paused")), &View::default());
