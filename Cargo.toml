@@ -19,11 +19,12 @@ serde_json = "1"
 libc = "0.2"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-util", "io-std", "process", "time", "sync", "net"] }
 
-ureq = { version = "2", default-features = false, features = ["tls", "socks-proxy"] }
+ureq = { version = "2", default-features = false, features = ["tls", "socks-proxy", "gzip"] }
 sha2 = "0.10"
 base64 = "0.22"
 
 [dev-dependencies]
+flate2 = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "io-util", "process", "time", "net", "sync"] }
 
 [profile.release]

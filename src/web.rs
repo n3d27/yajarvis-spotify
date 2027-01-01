@@ -203,7 +203,8 @@ async fn http(method: &'static str, url: String, auth: String, form: &[(&'static
         match res {
             Ok(r) | Err(ureq::Error::Status(_, r)) => {
                 let status = r.status();
-                Ok(Reply { status, body: r.into_string().unwrap_or_default() })
+                let body = r.into_string().map_err(|_| "не удалось прочитать ответ Spotify".to_string())?;
+                Ok(Reply { status, body })
             }
             Err(_) => Err("нет связи со Spotify".into()),
         }
@@ -483,6 +484,49 @@ pub async fn wave_uri_at(base: &Base, keys: &Keys, store_path: &Path) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Один ответ вместо Spotify. Дожидаемся всех заголовков, прежде чем закрывать соединение.
+    async fn http_reply(headers: &str, body: &[u8]) -> Result<Reply, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/search", listener.local_addr().unwrap());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" { break; }
+            }
+            let head = format!("HTTP/1.1 200 OK\r\n{headers}\r\nConnection: close\r\n\r\n");
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(http("GET", url, String::from("Bearer test"), &[]), serve);
+        reply
+    }
+
+    #[tokio::test]
+    async fn spotify_reads_gzip_json() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let json = r#"{"tracks":{"items":[{"name":"Музыка"}]}}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(json.as_bytes()).unwrap();
+        let body = encoder.finish().unwrap();
+        let headers = format!("Content-Encoding: gzip\r\nContent-Length: {}", body.len());
+        assert_eq!(http_reply(&headers, &body).await.unwrap().body, json);
+    }
+
+    #[tokio::test]
+    async fn truncated_reply_is_a_read_error() {
+        let reply = http_reply("Content-Length: 100", b"{").await;
+        assert_eq!(reply.err().as_deref(), Some("не удалось прочитать ответ Spotify"));
+    }
 
     #[test]
     fn spotify_errors_are_explained() {
