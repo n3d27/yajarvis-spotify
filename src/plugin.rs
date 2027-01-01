@@ -1401,13 +1401,14 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
     let mut checked = None;
     loop {
         let sh = state.lock().unwrap().clone();
-        let version = std::fs::read(sh.ctx.dir.join("version")).ok();
+        let version = Some(std::fs::read(sh.ctx.dir.join("version")).ok());
         if version != checked {
             checked = version;
             crate::buttons::leave_to_jarvis(&sh.ctx.dir);
         }
         let way = road.borrow_and_update().clone();
         let vpn = matches!(way, Some(Route::Vpn { .. }));
+        let known = vpn || way == Some(Route::Direct);
         let env = login.soloist_env(&proc);
         let uses = |url: &str| env.as_ref().is_some_and(|e| relay::has_var(e, &format!("ALL_PROXY={url}")));
         // VPN могли выключить, пока плагин обновляли, а Soloist ещё ходит через прокси.
@@ -1447,7 +1448,7 @@ async fn guide_soloist(state: Arc<Mutex<Shared>>, login: Arc<Login>, root: Strin
         // дорогой идти, не перезапускаем: он ушёл бы мимо VPN.
         if right && env.is_some() {
             tries = 0;
-        } else if !right && way.is_some() && env.is_some() && tries < GUIDE_TRIES && (unheard || sh.quiet_now().await) {
+        } else if !right && known && env.is_some() && tries < GUIDE_TRIES && (unheard || sh.quiet_now().await) {
             tries += 1;
             login.restart_soloist();
         }

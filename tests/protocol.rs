@@ -2130,6 +2130,24 @@ async fn bridge_leaves_the_buttons_to_jarvis() {
     p.finish().await;
 }
 
+/// Живая проверка 02.01: пока VPN «применяет настройки», Soloist перезапускался мимо него, а потом ещё раз уже через него.
+#[tokio::test(flavor = "current_thread")]
+async fn soloist_never_restarts_past_a_vpn_that_is_not_ready() {
+    let mut p = harness::start_with("vpnwait", None, json!({"pause": true})).await;
+    p.boot_soloist("export APULSE_DIAG=0");
+    p.now("{}", "paused", 1000);
+    std::fs::write(p.solo.join("bin/soloist-bridge"), "HARDWARE_BUTTONS=").unwrap();
+    std::fs::write(p.solo.join("version"), "v1.6.5\n").unwrap();
+    p.route = json!({"error": "VPN применяет настройки"});
+    p.listen(7000).await;
+    assert!(p.starts().is_empty(), "{:?}", p.starts());
+    p.route = vpn::Vpn::start("127.0.0.1:9".into()).await.route();
+    p.listen(7000).await;
+    let starts = p.starts();
+    assert!(starts.len() == 1 && starts[0].starts_with("socks5h://soloist:"), "{starts:?}");
+    p.finish().await;
+}
+
 /// Под голосом музыка тише, а не на паузе: плагин сам пускает звук Soloist через петлю. Кому нужна пауза, включает
 /// её в настройках, и всё возвращается как было.
 #[tokio::test(flavor = "current_thread")]
