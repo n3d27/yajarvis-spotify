@@ -114,11 +114,24 @@ pub fn link(uri: &str) -> String {
 }
 
 pub fn track(sp: &SpotState) -> Value {
-    json!({"ID": sp.uri, "Title": sp.title, "Author": sp.artists, "Art": sp.cover, "Url": link(&sp.uri)})
+    let mut row = json!({"ID": sp.uri, "Title": sp.title, "Author": sp.artists, "Art": sp.cover, "Url": link(&sp.uri)});
+    if !sp.album.is_empty() {
+        row["Album"] = json!(sp.album);
+    }
+    row
 }
 
 fn label(sp: &SpotState) -> String {
-    if sp.artists.is_empty() { format!("«{}»", sp.title) } else { format!("«{}» — {}", sp.title, sp.artists) }
+    let text = if sp.artists.is_empty() {
+        format!("«{}»", sp.title)
+    } else {
+        format!("«{}» — {}", sp.title, sp.artists)
+    };
+    if sp.album.is_empty() {
+        text
+    } else {
+        format!("{text}, альбом «{}»", sp.album)
+    }
 }
 
 pub fn remote(sp: Option<&SpotState>, v: &View) -> Value {

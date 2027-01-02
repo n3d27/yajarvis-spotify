@@ -389,6 +389,36 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
     if words.is_empty() {
         return None;
     }
+    if kind == Kind::Any {
+        if let Some((a, t)) = requested_song(query) {
+            return exact_song(search, a, t);
+        }
+        let q = norm(query);
+        let mut names: Vec<_> = search
+            .pointer("/artists/items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .chain(
+                search
+                    .pointer("/tracks/items")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|t| t["artists"].as_array().into_iter().flatten()),
+            )
+            .map(|a| norm(s(a, "/name")))
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        if !names.contains(&q) && album_name(query).is_none() {
+            for artist in names {
+                if let Some(t) = q.strip_prefix(&format!("{artist} ")) {
+                    return exact_song(search, &artist, t);
+                }
+            }
+        }
+    }
     let cands = candidates(kind, search);
     let said: Vec<String> = norm(query).split(' ').map(str::to_string).collect();
     // Назвали исполнителя: песня с его именем в названии не подходит, если только вся просьба — не её название.
@@ -401,7 +431,14 @@ pub fn pick(query: &str, kind: Kind, search: &Value) -> Option<Pick> {
         let cands: Vec<Cand> = cands.into_iter().filter(whole).collect();
         return find(&said, kind, search, &cands);
     }
-    find(&words, kind, search, &cands)
+    let chosen = find(&words, kind, search, &cands)?;
+    if kind == Kind::Any
+        && chosen.uri.starts_with("spotify:artist:")
+        && norm(query).starts_with(&format!("{} ", norm(&chosen.label)))
+    {
+        return None;
+    }
+    Some(chosen)
 }
 
 /// Песня, которая так и называется: «Группа крови», «включи группу крови». `known` — её поёт кто-то из
@@ -691,4 +728,60 @@ mod tests {
         }
     }
     #[test] fn pick_skips_nulls() { let v = serde_json::json!({"tracks":{"items":[null]}}); assert!(pick("что угодно", Kind::Any, &v).is_none()); }
+}
+
+pub fn requested_song(q: &str) -> Option<(&str, &str)> {
+    let q = q.trim();
+    let bare = ["трек ", "песню ", "песня "]
+        .iter()
+        .find_map(|p| q.strip_prefix(p))
+        .unwrap_or(q);
+    for sep in [" — ", " – ", " - "] {
+        if let Some((a, t)) = bare.split_once(sep)
+            && !norm(a).is_empty()
+            && !norm(t).is_empty()
+        {
+            return Some((a.trim(), t.trim()));
+        }
+    }
+    if bare != q && !norm(bare).is_empty() {
+        return Some(("", bare));
+    }
+    None
+}
+
+pub fn exact_song(search: &Value, artist: &str, title: &str) -> Option<Pick> {
+    let (a, t) = (norm(artist), norm(title));
+    search.pointer("/tracks/items")?.as_array()?.iter().find_map(|it| {
+        let uri = s(it, "/uri");
+        let name = s(it, "/name");
+        if !uri.starts_with("spotify:track:") || it["is_playable"] == false || norm(name) != t {
+            return None;
+        }
+        let names = artist_names(it);
+        if !a.is_empty() && norm(&names) != a && !it["artists"].as_array()?.iter().any(|v| norm(s(v, "/name")) == a) {
+            return None;
+        }
+        Some(Pick {
+            uri: uri.into(),
+            label: format!("{names} — {name}"),
+        })
+    })
+}
+
+#[test]
+fn precise_songs() {
+    let v = serde_json::json!({"artists":{"items":[{"name":"DemoBand","uri":"spotify:artist:a"}]},
+        "tracks":{"items":[
+        {"name":"TestSong","uri":"spotify:track:s","artists":[{"name":"DemoBand"}]},
+        {"name":"DemoBand","uri":"spotify:track:c","artists":[{"name":"Cover"}]},
+        {"name":"DemoBand (Live)","uri":"spotify:track:l","artists":[{"name":"DemoBand"}]},
+        {"name":"DemoBand","uri":"spotify:track:r","artists":[{"name":"DemoBand"}]}]}});
+    assert_eq!(requested_song("DemoBand — DemoBand"), Some(("DemoBand", "DemoBand")));
+    assert_eq!(exact_song(&v, "demoband", "DemoBand").unwrap().uri, "spotify:track:r");
+    assert!(exact_song(&v, "DemoBand", "Нет такой").is_none());
+    assert_eq!(requested_song("Sample 123"), None);
+    assert_eq!(pick("DemoBand DemoBand", Kind::Any, &v).unwrap().uri, "spotify:track:r");
+    assert_eq!(pick("DemoBand", Kind::Any, &v).unwrap().uri, "spotify:artist:a");
+    assert!(pick("DemoBand Нет такой", Kind::Any, &v).is_none());
 }

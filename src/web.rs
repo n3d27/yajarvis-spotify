@@ -349,6 +349,29 @@ pub async fn search(keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>
 }
 
 pub async fn search_at(base: &Base, keys: &Keys, query: &str, kind: Kind) -> Result<Option<Pick>, String> {
+    if matches!(kind, Kind::Any | Kind::Track)
+        && let Some((a, t)) = crate::pick::requested_song(query)
+    {
+        let clean = |s: &str| {
+            s.replace(['"', '«', '»'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (artist, title) = (clean(a), clean(t));
+        let mut filter = format!("track:\"{title}\"");
+        if !artist.is_empty() {
+            filter.push_str(&format!(" artist:\"{artist}\""));
+        }
+        for q in [filter, format!("{artist} {title}").trim().to_owned()] {
+            let url = search_url(&base.api, &q, Kind::Track).replace("&limit=5", "&limit=10");
+            let v = app_get(keys, base, url).await?;
+            if let Some(p) = crate::pick::exact_song(&v, a, t) {
+                return Ok(Some(p));
+            }
+        }
+        return Ok(None);
+    }
     // Просили альбом. Нет такого — так и скажем: песня с этим названием или другой альбом исполнителя его не заменят.
     // Другое дело песня, которая сама называется «Старый альбом».
     if kind == Kind::Any && let Some(name) = album_name(query) {
