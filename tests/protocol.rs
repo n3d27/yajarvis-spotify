@@ -19,7 +19,7 @@ async fn init_then_command_then_shutdown() {
     write_frame(&mut stdin, &json!({"id":1,"method":"init","params":{"api":2,"info":{},"settings":{"login_page":false}}})).await.unwrap();
     let reply = read_frame(&mut stdout).await.unwrap();
     assert_eq!(reply["result"]["api"], 2);
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), 5);
 
     write_frame(&mut stdin, &json!({"id":2,"method":"command","params":"привет"})).await.unwrap();
     let mut reply = read_frame(&mut stdout).await.unwrap();
@@ -471,7 +471,16 @@ async fn music_is_started_only_by_the_core_tool() {
     let mut p = harness::start("tools", None).await;
     let tools = p.tools.as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, ["spotify_playlists", "spotify_shuffle", "spotify_resume", "spotify_album"]);
+    assert_eq!(
+        names,
+        [
+            "spotify_playlists",
+            "spotify_shuffle",
+            "spotify_resume",
+            "spotify_album",
+            "spotify_catalog"
+        ]
+    );
     // Ядро молча отбрасывает инструменты другой формы.
     assert!(tools.iter().all(|t| t["type"] == "function" && t["parameters"].is_object()));
     let told = p.call("tool", json!({"name": "spotify_playlists", "arguments": {}})).await;
@@ -2603,4 +2612,115 @@ async fn turning_spotify_on_with_nothing_paused_starts_music() {
     assert_eq!(opened["answer"], asked["answer"]);
     assert_eq!(p.call("command", json!("выключи спотифай")).await, json!(null));
     p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_music_starts_during_dialog() {
+    let env = [
+        ("JARVIS_SPOTIFY_CAPTURE", "sleep 60".to_string()),
+        ("JARVIS_SPOTIFY_APLAY", "false".to_string()),
+    ];
+    let mut p = harness::start_env("quickshared", None, json!({}), &env).await;
+    p.listen(500).await;
+    dialog(&mut p, "listening").await;
+    p.music("play_liked", json!({"shuffle": false})).await;
+    assert_eq!(p.wait_log(2).await, ["shuffle off", format!("play {LIKED}").as_str()]);
+    dialog(&mut p, "ended").await;
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn confirmed_song_protocol() {
+    let env = [
+        ("JARVIS_SPOTIFY_CAPTURE", "sleep 60".to_string()),
+        ("JARVIS_SPOTIFY_APLAY", "false".to_string()),
+    ];
+    let mut p = harness::start_env("confirmed", None, json!({}), &env).await;
+    p.playing();
+    p.listen(500).await;
+    dialog(&mut p, "listening").await;
+    let id = "spotify:track:5cEsFmTLxsQfKm9OOMws28";
+    let ok = p.music("play_id", json!({"id":id,"title":"target"})).await;
+    assert_eq!(ok["value"]["ID"], id, "{ok}");
+    let bad = p
+        .music("play_id", json!({"id":"spotify:track:wrong","title":"other"}))
+        .await;
+    assert!(bad["error"].as_str().unwrap_or("").contains("не подтвердил"), "{bad}");
+    dialog(&mut p, "ended").await;
+    p.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn album_direct_without_search() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let uri = "spotify:track:5cEsFmTLxsQfKm9OOMws28";
+    let server = tokio::spawn(async move {
+        while let Ok((mut c, _)) = listener.accept().await {
+            let mut buf = [0; 4096];
+            let n = c.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap();
+            tx.send(path.to_owned()).unwrap();
+            let body=match path {
+                "/api/token"=>json!({"access_token":"sample","expires_in":3600}),
+                "/v1/albums/76ThthchnyANx9FJUhFkPX"=>json!({"name":"A","uri":"spotify:album:76ThthchnyANx9FJUhFkPX","tracks":{"items":[{"name":"First","uri":"spotify:track:one"},{"name":"Second","uri":uri}],"total":2}}),
+                _=>json!({})
+            }.to_string();
+            let _ = c
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = c.shutdown().await;
+            let _ = c.read_to_end(&mut Vec::new()).await;
+        }
+    });
+    let env = [
+        ("JARVIS_SPOTIFY_API", addr),
+        ("JARVIS_SPOTIFY_CAPTURE", "sleep 60".to_string()),
+        ("JARVIS_SPOTIFY_APLAY", "false".to_string()),
+    ];
+    let mut p = harness::start_env(
+        "byalbum",
+        None,
+        json!({"client_id":"test","client_secret":"example"}),
+        &env,
+    )
+    .await;
+    p.playing();
+    p.listen(500).await;
+    let list = p
+        .call(
+            "tool",
+            json!({"name":"spotify_catalog","arguments":{"action":"tracks"}}),
+        )
+        .await;
+    assert!(list.as_str().unwrap_or("").contains("2. Second"), "{list}");
+    for q in ["с альбома номер 2", "Second"] {
+        let r = p.music("play", json!({"query":q})).await;
+        assert_eq!(r["value"]["ID"], uri, "{r}");
+    }
+    let before = p.log();
+    let miss = p.music("play", json!({"query":"номер 3"})).await;
+    assert!(miss["error"].as_str().unwrap_or("").contains("всего 2"), "{miss}");
+    assert_eq!(before, p.log());
+    let mut paths = Vec::new();
+    while let Ok(x) = rx.try_recv() {
+        paths.push(x)
+    }
+    assert_eq!(
+        paths.iter().filter(|v| v.starts_with("/v1/albums/")).count(),
+        1,
+        "{paths:?}"
+    );
+    assert!(!paths.iter().any(|x| x.contains("/search")), "{paths:?}");
+    p.finish().await;
+    server.abort();
 }
