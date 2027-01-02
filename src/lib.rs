@@ -1,3 +1,5 @@
+pub mod album;
+pub mod catalog;
 pub mod buttons;
 pub mod events;
 pub mod keys;

@@ -18,6 +18,7 @@ async fn spotify(total: Option<u32>) -> Base {
                 let (code, body) = match (path.as_str(), total) {
                     ("/api/token", _) => (200, r#"{"access_token":"at","expires_in":3600}"#.to_string()),
                     ("/v1/me", _) => (200, r#"{"id":"me"}"#.to_string()),
+                    (q, Some(99)) if q.contains("type=track&") && q.contains("DemoBand") => (200,r#"{"tracks":{"items":[{"uri":"spotify:track:s","name":"TestSong","artists":[{"name":"DemoBand"}]},{"uri":"spotify:track:r","name":"DemoBand","artists":[{"name":"DemoBand"}]}]}}"#.to_string()),
                     (_, Some(0)) => (200, r#"{"total":0,"items":[]}"#.to_string()),
                     (_, Some(n)) => (200, format!(r#"{{"total":{n},"items":[{{"track":{{"uri":"spotify:track:T1"}}}}]}}"#)),
                     (_, None) => (500, "{}".to_string()),
@@ -98,4 +99,17 @@ async fn refusal_by_country_is_named() {
         assert!(web::is_refusal(why));
     }
     assert!(!web::is_refusal("HTTP 403"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn strict_search() {
+    let base = spotify(Some(99)).await;
+    let k = keys();
+    let find = |q| web::search_at(&base, &k, q, spotify_core::pick::Kind::Any);
+    assert_eq!(
+        find("DemoBand — DemoBand").await.unwrap().unwrap().uri,
+        "spotify:track:r"
+    );
+    assert!(find("DemoBand — Нет такой").await.unwrap().is_none());
+    assert!(find("Пример — Нет такой").await.unwrap().is_none());
 }

@@ -373,6 +373,7 @@ struct Shared {
     ctx: Arc<Ctx>,
     flags: Arc<Mutex<Flags>>,
     cache: Arc<Cache>,
+    album_cache: Arc<crate::album::Cache>,
     shelf: Arc<Mutex<Shelf>>,
     /// Команды Soloist по очереди, в фоне: ответ ядру не ждёт их.
     queue: tokio::sync::mpsc::UnboundedSender<Order>,
@@ -395,6 +396,46 @@ impl Shared {
         let c = &self.ctx;
         if c.missing_keys(want) {
             return Err(NO_KEYS.into());
+        }
+        if want == Want::Find(Kind::Any) {
+            let req = crate::album::Request::parse(query);
+            let current = if req.strict || (crate::pick::album_name(query).is_none() && self.album_cache.ready()) {
+                tokio::time::timeout(Duration::from_millis(1200), c.soloist.now())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(sp) = current.filter(crate::album::usable) {
+                let api = crate::catalog::Catalog {
+                    keys: &c.keys,
+                    base: &web::Base::default(),
+                };
+                let choice = tokio::time::timeout(
+                    Duration::from_secs(if req.strict { 10 } else { 3 }),
+                    self.album_cache.choose(&api, &sp, &req),
+                )
+                .await;
+                match choice {
+                    Ok(Ok(Some((uri, label)))) => {
+                        if !c
+                            .soloist
+                            .now()
+                            .await
+                            .is_some_and(|p| crate::album::usable(&p) && p.album_uri == sp.album_uri)
+                        {
+                            return Err("Альбом сменился, повторите просьбу.".into());
+                        }
+                        return Ok(Plan::new(uri, label, None));
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) if req.strict => return Err("Не удалось вовремя получить список альбома.".into()),
+                    _ => {}
+                }
+            } else if req.strict {
+                return Err("Уточните альбом, у колонки нет текущего списка.".into());
+            }
         }
         let mut query = query.trim().to_string();
         if want == Want::Find(Kind::Playlist) {
@@ -571,13 +612,13 @@ impl Shared {
         }
     }
 
-    /// Начать ожидание, пока Джарвис договорит. `None` — он молчит, можно играть сразу.
+    /// При микшировании ядром запускать сразу, иначе ждать тишины.
     fn hold(&self) -> Option<(u64, tokio::sync::watch::Receiver<Level>)> {
         let rx = self.level.subscribe();
-        let silent = rx.borrow().busy() == Some(false);
+        let immediate = (self.ctx.duck && self.relay.is_some()) || rx.borrow().busy() == Some(false);
         let mut f = self.flags.lock().unwrap();
         f.holds += 1;
-        f.held = (!silent).then_some(f.holds);
+        f.held = (!immediate).then_some(f.holds);
         f.held.map(|id| (id, rx))
     }
 
@@ -681,7 +722,10 @@ impl Shared {
                 Err(_) => f.starting = None,
             }
         }
-        let started = self.start(plan?).await.map(|_| ());
+        let started = match self.start(plan?).await {
+            Ok(p) => self.checked_play(p).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
         if started.is_err() {
             self.flags.lock().unwrap().by_phrase = None;
         }
@@ -1070,18 +1114,19 @@ impl Shared {
             Req::Play { query } if query.is_empty() => Err("Что включить в Spotify?".into()),
             Req::Play { query } if library::is_uri(&query) => {
                 let title = self.shelf.lock().unwrap().title(&query).unwrap_or_default();
-                self.start(Plan::new(query, title, None)).await.map(Plan::track)
+                self.checked_play(self.start(Plan::new(query, title, None)).await?)
+                    .await
             }
             // «Включи спотифай» модель иногда понимает сразу двумя способами: музыка уже продолжилась.
             Req::Play { query } if music::want_of(&query) == Want::Music && self.just_opened().is_some() => {
                 Ok(self.just_opened().map_or(Value::Null, Plan::track))
             }
             Req::Play { query } => match self.plan_words(&query).await {
-                Ok(p) => self.start_once(p).await.map(Plan::track),
+                Ok(p) => self.checked_play(self.start_once(p).await?).await,
                 Err(e) => Err(e),
             },
             Req::PlayId { id, title } if id.starts_with("spotify:") => {
-                self.start(Plan::new(id, title, None)).await.map(Plan::track)
+                self.checked_play(self.start(Plan::new(id, title, None)).await?).await
             }
             Req::PlayId { .. } => Err(UNKNOWN.into()),
             Req::PlayLiked { shuffle } => {
@@ -1099,7 +1144,7 @@ impl Shared {
                     self.plan(Want::Find(Kind::Playlist), &query).await.map(|p| p.with_shuffle(shuffle))
                 };
                 match plan {
-                    Ok(p) => self.start_once(p).await.map(Plan::track),
+                    Ok(p) => self.checked_play(self.start_once(p).await?).await,
                     Err(e) => Err(e),
                 }
             }
@@ -1697,6 +1742,7 @@ impl SpotifyPlugin {
             relay: None,
             flags: Arc::new(Mutex::new(Flags::default())),
             cache: cache.clone(),
+            album_cache: Arc::default(),
             shelf: Arc::new(Mutex::new(Shelf::default())),
             queue: spawn_queue(cache, pausing.clone(), speaker.clone()),
             speaker,
@@ -1837,6 +1883,36 @@ impl Plugin for SpotifyPlugin {
                     let act = tokio::time::timeout(LIBRARY_BUDGET, login.card_action(&action, url.as_deref())).await;
                     Ok(json!({"message": act.unwrap_or("Spotify не ответил вовремя. Попробуйте ещё раз.".into())}))
                 }
+                "tool" if params["name"] == crate::catalog::TOOL => {
+                    let result = tokio::time::timeout(TOOL_BUDGET, async {
+                        let args = &params["arguments"];
+                        let sp = sh.ctx.soloist.now().await;
+                        let api = crate::catalog::Catalog {
+                            keys: &sh.ctx.keys,
+                            base: &web::Base::default(),
+                        };
+                        if args["action"] == "tracks"
+                            && let Some(p) = sp.as_ref().filter(|v| crate::album::usable(v))
+                        {
+                            let name = args["album"].as_str().unwrap_or("").trim();
+                            let artist = args["artist"].as_str().unwrap_or("").trim();
+                            if (name.is_empty() || name.eq_ignore_ascii_case(&p.album))
+                                && (artist.is_empty() || artist.to_lowercase() == p.primary_artist.to_lowercase())
+                            {
+                                return sh
+                                    .album_cache
+                                    .list(&api, p, args["offset"].as_u64().unwrap_or(0) as usize)
+                                    .await;
+                            }
+                        }
+                        api.info(args, sp.as_ref()).await
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("Spotify не ответил вовремя.".into()));
+                    Ok(result
+                        .unwrap_or_else(|e| format!("Не удалось получить справку Spotify. {e}"))
+                        .into())
+                }
                 "music" => {
                     let r = sh.music(&params).await;
                     // «Перемотай на минуту» — просьба закончена, а ядро слушает дальше. «Дальше» и лайк сюда не входят: они чаще
@@ -1950,7 +2026,7 @@ impl Plugin for SpotifyPlugin {
                     если название не сказали — только исполнитель, для последнего альбома — «последний Кино»"}},
                 "required": ["album"]
             }
-        })]
+        }), crate::catalog::schema()]
     }
 
     fn configure(&self, settings: Map<String, Value>) {
@@ -2012,4 +2088,65 @@ mod tests {
         let shelf = shelf.lock().unwrap();
         assert!(shelf.library.is_none() && shelf.liked.is_none() && shelf.liked_ids.is_empty());
     }
+}
+
+fn confirmed_song(uri: &str, sp: &SpotState) -> bool {
+    sp.status == "playing" && !sp.buffering && !sp.elsewhere && sp.uri == uri
+}
+
+impl Shared {
+    async fn checked_play(&self, mut plan: Plan) -> Result<Value, String> {
+        if !plan.uri.starts_with("spotify:track:") || !self.ctx.duck || self.relay.is_none() {
+            return Ok(plan.track());
+        }
+        let mut last = String::new();
+        let confirmed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(sp) = self.ctx.soloist.now().await
+                    && sp.status == "playing"
+                    && !sp.buffering
+                    && !sp.elsewhere
+                {
+                    last = format!("{} — {}", sp.artists, sp.title);
+                    if confirmed_song(&plan.uri, &sp) {
+                        if !sp.title.is_empty() && !sp.artists.is_empty() {
+                            plan.label = last.clone();
+                        }
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await;
+        if confirmed.is_ok() {
+            Ok(plan.track())
+        } else {
+            let actual = if last.is_empty() {
+                String::new()
+            } else {
+                format!(" Сейчас играет «{last}».")
+            };
+            Err(format!(
+                "Soloist не подтвердил запуск «{}» на колонке.{actual}",
+                plan.label
+            ))
+        }
+    }
+}
+
+#[test]
+fn verify_local_playback() {
+    let mut sp = crate::soloist::parse_now(include_str!("../tests/fixtures/now_playing.json")).unwrap();
+    let id = sp.uri.clone();
+    assert!(!confirmed_song(&id, &sp));
+    sp.status = "playing".into();
+    sp.elsewhere = false;
+    assert!(!confirmed_song("spotify:track:wrong", &sp));
+    assert!(confirmed_song(&id, &sp));
+    sp.buffering = true;
+    assert!(!confirmed_song(&id, &sp));
+    sp.buffering = false;
+    sp.elsewhere = true;
+    assert!(!confirmed_song(&id, &sp));
 }

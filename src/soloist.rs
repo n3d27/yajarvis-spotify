@@ -30,6 +30,9 @@ pub struct SpotState {
     pub title: String,
     pub artists: String,
     pub album: String,
+    pub album_uri: String,
+    pub artist_uri: String,
+    pub primary_artist: String,
     pub cover: String,
     pub pos_ms: u64,
     /// Когда позиция была такой, мс Unix. 0 — время трека не идёт.
@@ -100,6 +103,17 @@ pub(crate) fn parse_state(v: &Value) -> Option<SpotState> {
         uri,
         title: name_of(deco),
         artists,
+        album_uri: item
+            .pointer("/decorations/parent/entity/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        artist_uri: item
+            .pointer("/decorations/creators/0/entity/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        primary_artist: name_of(item.pointer("/decorations/creators/0/entity/decorations")),
         album: name_of(deco.and_then(|d| d.pointer("/parent/entity/decorations"))),
         cover,
         pos_ms: v.pointer("/position/position_ms").and_then(Value::as_u64).unwrap_or(0),
